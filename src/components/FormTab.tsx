@@ -1065,13 +1065,6 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                     </div>
                     <Badge variant="secondary" className="bg-white border text-[10px] font-bold uppercase">{a.color} • {a.size}</Badge>
                   </div>
-                  
-          <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg text-amber-800 text-xs mb-4">
-            <p className="font-bold flex items-center gap-1 mb-1">
-              <Info className="w-3 h-3" /> Important: 403 Forbidden Error?
-            </p>
-            <p>If models see a 403 error, make sure you are using the <strong>Shared App URL</strong> (from the Share menu) and not the development URL.</p>
-          </div>
 
           <div className="space-y-4 pt-2 border-t border-slate-200/50">
                     <div className="space-y-1.5">

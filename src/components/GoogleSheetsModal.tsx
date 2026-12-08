@@ -59,8 +59,11 @@ export function GoogleSheetsModal({
     status?: number;
     error?: string;
     message?: string;
+    scriptVersion?: string;
     instructions?: string[];
   } | null>(null);
+
+  const LATEST_SCRIPT_VERSION = "v4.0-clean-mail-reminder";
 
   const [copiedScript, setCopiedScript] = useState(false);
   const [activeTab, setActiveTab] = useState<"status" | "config" | "code">("status");
@@ -78,6 +81,7 @@ export function GoogleSheetsModal({
         status: res.status,
         error: res.error,
         message: res.message,
+        scriptVersion: res.scriptVersion,
         instructions: res.instructions,
       });
 
@@ -240,18 +244,49 @@ export function GoogleSheetsModal({
             )}
 
             {/* SUCCESS CARD */}
-            {testResult?.success && (
+            {testResult?.success && testResult.scriptVersion === LATEST_SCRIPT_VERSION && (
               <div className="rounded-lg border border-emerald-300 bg-emerald-50/80 p-4 text-emerald-950">
                 <div className="flex items-center gap-3">
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                   <div>
                     <h4 className="font-bold text-sm text-emerald-900">
-                      Connection Active &amp; Verified!
+                      Connection Active &amp; Latest Email Script Verified (v4.0)
                     </h4>
                     <p className="text-xs text-emerald-700 mt-0.5">
-                      Google Apps Script Web App responding properly. Data will automatically write to Google Sheets and emails will be sent.
+                      Google Apps Script Web App is up to date — clean round emails, amber Reminder emails (R1–R5), and Google Sheet sync are active.
                     </p>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* OLD SCRIPT VERSION WARNING CARD */}
+            {testResult?.success && testResult.scriptVersion !== LATEST_SCRIPT_VERSION && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50/90 p-4 text-amber-950 space-y-2.5">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <h4 className="font-bold text-sm text-amber-950">
+                      Connected, but Google Apps Script is Running an Older Version
+                    </h4>
+                    <p className="text-xs text-amber-900 leading-relaxed">
+                      Your Google Sheet is still running an older deployed script (which causes <code className="px-1 py-0.5 bg-amber-100 rounded">&quot; +</code> symbols in emails and lacks the separate Reminder Mail subject/template). Copy the new script below, paste it in <strong>Extensions &gt; Apps Script</strong>, and deploy a <strong>New version</strong>.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pl-8">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      copyScriptCode();
+                      setActiveTab("code");
+                    }}
+                    className="h-8 text-xs gap-1.5 bg-amber-600 hover:bg-amber-700 text-white"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy New Script &amp; View Steps
+                  </Button>
                 </div>
               </div>
             )}

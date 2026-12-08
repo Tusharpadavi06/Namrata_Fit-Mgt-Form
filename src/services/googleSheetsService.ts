@@ -193,6 +193,7 @@ export async function testGoogleSheetsConnection(
   type?: string;
   error?: string;
   message?: string;
+  scriptVersion?: string;
   instructions?: string[];
   responsePreview?: string;
 }> {
@@ -233,9 +234,15 @@ export async function testGoogleSheetsConnection(
           ],
         };
       }
+      let scriptVersion: string | undefined = undefined;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed.version === "string") scriptVersion = parsed.version;
+      } catch (_) {}
       return {
         success: direct.ok,
         status: direct.status,
+        scriptVersion,
         message: direct.ok ? "Connected to Google Apps Script successfully!" : text,
       };
     } catch (e: any) {

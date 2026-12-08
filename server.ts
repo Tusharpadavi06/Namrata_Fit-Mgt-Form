@@ -142,9 +142,17 @@ async function startServer() {
       }
 
       if (response.ok || responseText.includes("Success") || responseText.includes("PING_OK") || responseStatus < 400) {
+        let scriptVersion: string | undefined = undefined;
+        try {
+          const parsed = JSON.parse(responseText);
+          if (parsed && typeof parsed.version === "string") {
+            scriptVersion = parsed.version;
+          }
+        } catch (_) {}
         return res.json({
           success: true,
           status: responseStatus,
+          scriptVersion,
           message: "Connection successful! Google Apps Script is responding.",
           responsePreview: responseText.slice(0, 200)
         });

@@ -37,6 +37,8 @@
 //  8. 1-Click Cleanup & Migration of misplaced photos (fixAndCleanAllPhotoColumns).
 // =========================================================================================
 
+var SCRIPT_VERSION = "v4.0-clean-mail-reminder";
+
 /**
  * ⚡ ONE-CLICK AUTHORIZATION & DIAGNOSTIC FUNCTION
  * Run this function ONCE in the Apps Script Editor toolbar (Select "testAndAuthorizeDrive" and click "Run").
@@ -101,7 +103,12 @@ function doPost_original(e) {
 
     // 3. Handle connection health check ping
     if (data.type === "PING_TEST") {
-      return ContentService.createTextOutput("Success").setMimeType(ContentService.MimeType.TEXT);
+      return ContentService.createTextOutput(JSON.stringify({
+        success: true,
+        status: "ok",
+        message: "Success",
+        version: SCRIPT_VERSION
+      })).setMimeType(ContentService.MimeType.JSON);
     }
     
     // 4. Handle explicit EMAIL / REMINDER trigger
@@ -1090,21 +1097,21 @@ function sendMail(data) {
   
   var isReminder = Boolean(data.isReminder || data.type === "SEND_REMINDER_MAIL");
   var link = data.link || data.responseUrl;
-  var round = data.round || "1";
-  var styleName = data.styleNo || data.style_number || "New Sample";
-  var sampleType = data.sampleType || data.typeOfSample || "Fitting";
-  var modelName = data.modelName || "Model";
-  var sizeVal = data.size || "N/A";
-  var colorVal = data.color || "N/A";
-  var instructionsVal = data.description || "";
-  var reminderQuote = (data.reminderMessage || data.reminderQuote || "").trim();
+  var round = String(data.round || "1");
+  var styleName = String(data.styleNo || data.style_number || "New Sample");
+  var sampleType = String(data.sampleType || data.typeOfSample || "Fitting");
+  var modelName = String(data.modelName || "Model");
+  var sizeVal = String(data.size || "N/A");
+  var colorVal = String(data.color || "N/A");
+  var instructionsVal = String(data.description || "");
+  var reminderQuote = String(data.reminderMessage || data.reminderQuote || "").trim();
   if (isReminder && !reminderQuote) {
     reminderQuote = "Just a gentle reminder — we are waiting for your Round " + round + " fit comments on Style " + styleName + ". Your quick feedback helps us stay on schedule for the next fitting stage. Thank you!";
   }
 
-  var subject = isReminder
+  var subject = data.customSubject || (isReminder
     ? "Gentle Reminder: Pending Fit Comments for Style " + styleName + " (Round " + round + ")"
-    : "Action Required: Fit Comments for Style " + styleName + " (Round " + round + ")";
+    : "Action Required: Fit Comments for Style " + styleName + " (Round " + round + ")");
   
   var photoHtml = "";
   var photoUrl = data.samplePhotoUrl || data.samplePhoto || data.BI || "";
@@ -1112,8 +1119,8 @@ function sendMail(data) {
     photoHtml = 
       "<div style='text-align: center; margin: 20px 0; padding: 14px; background-color: #f8fafc; border-radius: 10px; border: 1px solid #e2e8f0;'>" +
         "<p style='margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #64748b; font-weight: bold;'>Garment Sample Reference Photo</p>" +
-        "<a href='" + photoUrl + "' target='_blank' style='display: inline-block;'>" +
-          "<img src='" + photoUrl + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0; object-fit: contain;' />" +
+        "<a href='" + escapeHtml(photoUrl) + "' target='_blank' style='display: inline-block;'>" +
+          "<img src='" + escapeHtml(photoUrl) + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0; object-fit: contain;' />" +
         "</a>" +
         "<p style='margin: 8px 0 0; font-size: 11px; color: #4f46e5;'>Tap photo to view in full resolution</p>" +
       "</div>";
@@ -1122,7 +1129,7 @@ function sendMail(data) {
   var instructionsRow = instructionsVal
     ? "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0; vertical-align: top; width: 140px;'>Instructions</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + instructionsVal + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + escapeHtml(instructionsVal) + "</td>" +
       "</tr>"
     : "";
 
@@ -1130,23 +1137,23 @@ function sendMail(data) {
     "<table cellpadding='0' cellspacing='0' style='width: 100%; border-collapse: separate; border-spacing: 0; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; margin: 18px 0; font-size: 14px;'>" +
       "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; width: 140px;'>Sample Type</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 500;'>" + sampleType + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 500;'>" + escapeHtml(sampleType) + "</td>" +
       "</tr>" +
       "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Style No</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 600; border-top: 1px solid #e2e8f0;'>" + styleName + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 600; border-top: 1px solid #e2e8f0;'>" + escapeHtml(styleName) + "</td>" +
       "</tr>" +
       "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Round</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>Round " + round + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>Round " + escapeHtml(round) + "</td>" +
       "</tr>" +
       "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Size</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + sizeVal + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + escapeHtml(sizeVal) + "</td>" +
       "</tr>" +
       "<tr>" +
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Color</td>" +
-        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + colorVal + "</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + escapeHtml(colorVal) + "</td>" +
       "</tr>" +
       instructionsRow +
     "</table>";
@@ -1154,36 +1161,37 @@ function sendMail(data) {
   var headerBg = isReminder ? "#d97706" : "#4f46e5";
   var headerTitle = isReminder ? "Gentle Reminder — Fit Feedback Pending" : "Fit Feedback Required";
   var ctaBg = isReminder ? "#d97706" : "#4f46e5";
-  var ctaLabel = isReminder ? "Submit Round " + round + " Feedback Now" : "Open Feedback Form";
+  var ctaLabel = isReminder ? "Submit Round " + escapeHtml(round) + " Feedback Now" : "Open Feedback Form";
   var introHtml = isReminder
     ? "<div style='margin: 14px 0 18px; padding: 14px 16px; background-color: #fffbeb; border-left: 4px solid #d97706; border-radius: 6px; color: #78350f; font-size: 14px; line-height: 1.6; font-style: italic;'>" +
-        "&ldquo;" + reminderQuote + "&rdquo;" +
+        "&ldquo;" + escapeHtml(reminderQuote) + "&rdquo;" +
       "</div>"
     : "<p style='margin: 0 0 14px;'>You have a new sample fit request that requires your comments and observations:</p>";
 
+  var safeLink = escapeHtml(link);
   var buttonHtml = link
     ? "<div style='text-align: center; margin: 26px 0 20px;'>" +
-        "<a href='" + link + "' style='background-color: " + ctaBg + "; color: #ffffff; padding: 13px 30px; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;'>" + ctaLabel + "</a>" +
+        "<a href='" + safeLink + "' style='background-color: " + ctaBg + "; color: #ffffff; padding: 13px 30px; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;'>" + ctaLabel + "</a>" +
       "</div>" +
       "<hr style='border: 0; border-top: 1px solid #e2e8f0; margin: 22px 0 14px;'>" +
       "<p style='margin: 0 0 6px; color: #64748b; font-size: 12px;'>If the button does not open, use this direct link:</p>" +
-      "<p style='margin: 0; font-size: 12px; word-break: break-all;'><a href='" + link + "' style='color: " + ctaBg + "; text-decoration: underline;'>" + link + "</a></p>"
+      "<p style='margin: 0; font-size: 12px; word-break: break-all;'><a href='" + safeLink + "' style='color: " + ctaBg + "; text-decoration: underline;'>" + safeLink + "</a></p>"
     : "<p style='color: #64748b; font-size: 13px;'>Sample has been assigned. Please coordinate with the fit technician.</p>";
 
-  var htmlBody = 
+  var htmlBody = data.customHtmlBody || (
     "<div style='font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background-color: #ffffff;'>" +
       "<div style='background-color: " + headerBg + "; padding: 24px 20px; text-align: center; color: #ffffff;'>" +
         "<h1 style='margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.01em;'>" + headerTitle + "</h1>" +
-        "<p style='margin: 6px 0 0; opacity: 0.94; font-size: 14px;'>Style: " + styleName + " &nbsp;|&nbsp; Round " + round + "</p>" +
+        "<p style='margin: 6px 0 0; opacity: 0.94; font-size: 14px;'>Style: " + escapeHtml(styleName) + " &nbsp;|&nbsp; Round " + escapeHtml(round) + "</p>" +
       "</div>" +
       "<div style='padding: 24px 26px; background-color: #ffffff; color: #334155; font-size: 14px; line-height: 1.6;'>" +
-        "<p style='margin: 0 0 12px;'>Hello <strong>" + modelName + "</strong>,</p>" +
+        "<p style='margin: 0 0 12px;'>Hello <strong>" + escapeHtml(modelName) + "</strong>,</p>" +
         introHtml +
         photoHtml +
         detailsTableHtml +
         buttonHtml +
       "</div>" +
-    "</div>";
+    "</div>");
 
   try {
     MailApp.sendEmail({
@@ -1193,7 +1201,12 @@ function sendMail(data) {
       replyTo: data.senderEmail || undefined,
       name: (data.senderName || "SOIE Fit System")
     });
-    return ContentService.createTextOutput("Mail sent successfully").setMimeType(ContentService.MimeType.TEXT);
+    return ContentService.createTextOutput(JSON.stringify({
+      success: true,
+      message: "Mail sent successfully",
+      isReminder: isReminder,
+      version: SCRIPT_VERSION
+    })).setMimeType(ContentService.MimeType.JSON);
   } catch (mErr) {
     Logger.log("sendMail error: " + mErr.message);
     return ContentService.createTextOutput("Error sending mail: " + mErr.message).setMimeType(ContentService.MimeType.TEXT);
@@ -1243,6 +1256,7 @@ function doGet(e) {
   return ContentService.createTextOutput(JSON.stringify({
     status: "ok",
     file: "Code.gs",
+    version: SCRIPT_VERSION,
     message: "SOIE Fit Comments & Photo Zoom Webhook is Active!",
     timestamp: new Date().toISOString()
   })).setMimeType(ContentService.MimeType.JSON);
