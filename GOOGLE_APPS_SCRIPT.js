@@ -104,8 +104,8 @@ function doPost_original(e) {
       return ContentService.createTextOutput("Success").setMimeType(ContentService.MimeType.TEXT);
     }
     
-    // 4. Handle explicit EMAIL trigger
-    if (data.type === "SEND_MAIL") {
+    // 4. Handle explicit EMAIL / REMINDER trigger
+    if (data.type === "SEND_MAIL" || data.type === "SEND_REMINDER_MAIL") {
       return sendMail(data);
     }
 
@@ -394,7 +394,7 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
 
   var cell = sheet.getRange(rowIndex, colIdx);
 
-  var rawInput = data.samplePhoto || data.samplePhotoUrl || data.sample_photo_url || data.sample_photo || data[targetCol] || data.BI;
+  var rawInput = data.samplePhotoBase64 || data.base64 || data.samplePhoto || data.samplePhotoUrl || data.sample_photo_url || data.sample_photo || data[targetCol] || data.BI;
   if (!rawInput) return;
 
   var photoStr = "";
@@ -417,56 +417,122 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
 
   var cleanStyle = String(data.styleNo || data.D || "Sample").replace(/[^a-zA-Z0-9_-]/g, "_");
 
-  // HTTP URL (e.g. Supabase Storage URL or Google Drive URL)
-  if (photoStr.indexOf("http") === 0) {
-    var match = photoStr.match(/https?:\/\/[^\s"\)]+/);
-    var cleanUrl = match ? match[0] : photoStr;
-    var directUrl = cleanUrl;
-    var viewUrl = cleanUrl;
-
-    var driveMatch = cleanUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || cleanUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/) || cleanUrl.match(/\/d\/([a-zA-Z0-9_-]+)/);
-    if (driveMatch && driveMatch[1]) {
-      var fId = driveMatch[1];
-      directUrl = "https://lh3.googleusercontent.com/d/" + fId;
-      viewUrl = "https://drive.google.com/file/d/" + fId + "/view";
-    }
-
-    cell.setFormula('=HYPERLINK("' + viewUrl + '", IMAGE("' + directUrl + '", 1))');
+  // Check if it's already a Google Drive link or ID
+  var driveMatch = photoStr.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || photoStr.match(/[?&]id=([a-zA-Z0-9_-]+)/) || photoStr.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch && driveMatch[1]) {
+    var fId = driveMatch[1];
+    var directUrl = "https://lh3.googleusercontent.com/d/" + fId;
+    cell.setFormula('=HYPERLINK("", IMAGE("' + directUrl + '", 1))');
     sheet.setRowHeight(rowIndex, 85);
     sheet.setColumnWidth(colIdx, 115);
     cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
-    cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n" + viewUrl);
+    cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + directUrl);
     return;
   }
 
-  // Base64 Data - Upload to Drive
-  try {
-    var folder = getOrCreatePhotoFolder(data.folderId);
-    var subFolderName = cleanStyle + "_Samples";
-    var targetFolder = folder;
+  // Base64 Data or explicit samplePhotoBase64 - Upload to Drive
+  var isBase64 = photoStr.indexOf("data:image") === 0 || (!photoStr.startsWith("http") && photoStr.length > 200);
+  if (!isBase64 && data.samplePhotoBase64 && String(data.samplePhotoBase64).indexOf("data:image") === 0) {
+    photoStr = String(data.samplePhotoBase64);
+    isBase64 = true;
+  }
 
+  if (isBase64) {
     try {
-      var subIter = folder.getFoldersByName(subFolderName);
-      if (subIter.hasNext()) {
-        targetFolder = subIter.next();
-      } else {
-        targetFolder = folder.createFolder(subFolderName);
-        try { targetFolder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) {}
+      var folder = getOrCreatePhotoFolder(data.folderId);
+      var subFolderName = cleanStyle + "_Samples";
+      var targetFolder = folder;
+
+      try {
+        var subIter = folder.getFoldersByName(subFolderName);
+        if (subIter.hasNext()) {
+          targetFolder = subIter.next();
+        } else {
+          targetFolder = folder.createFolder(subFolderName);
+          try { targetFolder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) {}
+        }
+      } catch (_) {
+        targetFolder = folder;
       }
-    } catch (_) {
-      targetFolder = folder;
+
+      var saved = saveImageToDrive(photoStr, cleanStyle + "_R" + round + "_Sample.jpg", targetFolder);
+      if (saved && saved.fileId) {
+        cell.setFormula('=HYPERLINK("", IMAGE("' + saved.directUrl + '", 1))');
+        sheet.setRowHeight(rowIndex, 85);
+        sheet.setColumnWidth(colIdx, 115);
+        cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
+        cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + saved.directUrl);
+        return;
+      }
+    } catch (sampleErr) {
+      Logger.log("Error in handleSamplePhotoAttachment base64: " + sampleErr.message);
+    }
+  }
+
+  // HTTP URL from other source (e.g. backend /uploads/ or external URL):
+  // Download with UrlFetchApp and upload to Google Drive so it receives a permanent lh3.googleusercontent.com link!
+  if (photoStr.indexOf("http") === 0) {
+    try {
+      var match = photoStr.match(/https?:\/\/[^\s"\)]+/);
+      var cleanUrl = match ? match[0] : photoStr;
+      // Guarantee HTTPS so Google doesn't block insecure connection
+      if (cleanUrl.indexOf("http://") === 0) {
+        cleanUrl = cleanUrl.replace(/^http:\/\//i, "https://");
+      }
+
+      var fetchedRes = UrlFetchApp.fetch(cleanUrl, { 
+        muteHttpExceptions: true,
+        followRedirects: true,
+        validateHttpsCertificates: false
+      });
+      if (fetchedRes.getResponseCode() === 200) {
+        var fetchedBlob = fetchedRes.getBlob().setName(cleanStyle + "_R" + round + "_Sample.jpg");
+        var folder2 = getOrCreatePhotoFolder(data.folderId);
+        var subFolderName2 = cleanStyle + "_Samples";
+        var targetFolder2 = folder2;
+
+        try {
+          var subIter2 = folder2.getFoldersByName(subFolderName2);
+          if (subIter2.hasNext()) targetFolder2 = subIter2.next();
+          else {
+            targetFolder2 = folder2.createFolder(subFolderName2);
+            try { targetFolder2.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) {}
+          }
+        } catch (_) {
+          targetFolder2 = folder2;
+        }
+
+        var driveFile = targetFolder2.createFile(fetchedBlob);
+        try { driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) {}
+        var fileId = driveFile.getId();
+        var driveDirectUrl = "https://lh3.googleusercontent.com/d/" + fileId;
+
+        cell.setFormula('=HYPERLINK("", IMAGE("' + driveDirectUrl + '", 1))');
+        sheet.setRowHeight(rowIndex, 85);
+        sheet.setColumnWidth(colIdx, 115);
+        cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
+        cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + driveDirectUrl);
+        return;
+      }
+    } catch (fetchErr) {
+      Logger.log("UrlFetchApp download error: " + fetchErr.message);
     }
 
-    var saved = saveImageToDrive(photoStr, cleanStyle + "_R" + round + "_Sample.jpg", targetFolder);
-    if (saved && saved.fileId) {
-      cell.setFormula('=HYPERLINK("' + saved.viewUrl + '", IMAGE("' + saved.directUrl + '", 1))');
-      sheet.setRowHeight(rowIndex, 85);
-      sheet.setColumnWidth(colIdx, 115);
-      cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
-      cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Click to view Full HD photo:\n" + saved.viewUrl);
+    // Fallback if UrlFetchApp fails
+    var match2 = photoStr.match(/https?:\/\/[^\s"\)]+/);
+    var cleanUrl2 = match2 ? match2[0] : photoStr;
+    var driveFallbackMatch = cleanUrl2.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || cleanUrl2.match(/[?&]id=([a-zA-Z0-9_-]+)/) || cleanUrl2.match(/\/d\/([a-zA-Z0-9_-]+)/);
+    if (driveFallbackMatch && driveFallbackMatch[1]) {
+      cleanUrl2 = "https://lh3.googleusercontent.com/d/" + driveFallbackMatch[1];
+    } else if (cleanUrl2.indexOf("http://") === 0) {
+      cleanUrl2 = cleanUrl2.replace(/^http:\/\//i, "https://");
     }
-  } catch (sampleErr) {
-    Logger.log("Error in handleSamplePhotoAttachment: " + sampleErr.message);
+    cell.setFormula('=HYPERLINK("", IMAGE("' + cleanUrl2 + '", 1))');
+    sheet.setRowHeight(rowIndex, 85);
+    sheet.setColumnWidth(colIdx, 115);
+    cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
+    cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n" + cleanUrl2);
+    return;
   }
 }
 
@@ -587,17 +653,10 @@ function handleAttachments(data, sheet, rowIndex) {
   var cell = sheet.getRange(rowIndex, colIdx);
   if (imageToEmbedUrl) {
     try {
-      var scriptUrl = "";
-      try { scriptUrl = ScriptApp.getService().getUrl(); } catch (_) {}
-
       var primaryId = photoFileIds.length > 0 ? photoFileIds[0] : "";
-      var directCdnZoomUrl = primaryId ? ("https://lh3.googleusercontent.com/d/" + primaryId + "=s0") : (primaryViewUrl || imageToEmbedUrl);
-      
-      var zoomDestinationUrl = (scriptUrl && scriptUrl.indexOf("http") === 0)
-        ? (scriptUrl + "?zoom=" + primaryId + "&folder=" + targetFolder.getId() + "&style=" + encodeURIComponent(cleanStyle) + "&round=" + round)
-        : directCdnZoomUrl;
+      var directImgUrl = primaryId ? ("https://lh3.googleusercontent.com/d/" + primaryId) : imageToEmbedUrl;
 
-      cell.setFormula('=HYPERLINK("' + zoomDestinationUrl + '", IMAGE("' + imageToEmbedUrl + '", 1))');
+      cell.setFormula('=HYPERLINK("", IMAGE("' + directImgUrl + '", 1))');
       
       sheet.setRowHeight(rowIndex, 85);
       sheet.setColumnWidth(colIdx, 115);
@@ -605,11 +664,9 @@ function handleAttachments(data, sheet, rowIndex) {
 
       var totalPhotos = photoViewLinks.length || (data.attachmentsCount || 1);
       var note = "📸 Fit Photos (" + totalPhotos + " Photos Attached):\n";
-      note += "👉 CLICK CELL TO ZOOM PHOTO DIRECTLY!\n\n";
       for (var k = 0; k < photoViewLinks.length; k++) {
-        note += "• Photo " + (k + 1) + " (Zoom): " + photoViewLinks[k].zoomUrl + "\n";
+        note += "• Photo " + (k + 1) + ": " + photoViewLinks[k].zoomUrl + "\n";
       }
-      note += "\n• Interactive Gallery: " + zoomDestinationUrl;
       cell.setNote(note);
 
     } catch (imgErr) {
@@ -911,7 +968,7 @@ function formatPhotoFormulaHelper(photoStr, filePrefix) {
       viewUrl = "https://drive.google.com/file/d/" + fId + "/view";
     }
     return {
-      formula: '=HYPERLINK("' + viewUrl + '", IMAGE("' + directUrl + '", 1))',
+      formula: '=HYPERLINK("", IMAGE("' + directUrl + '", 1))',
       directUrl: directUrl,
       viewUrl: viewUrl
     };
@@ -979,6 +1036,42 @@ function fixAndCleanAllPhotoColumns() {
         bhCell.clearContent();
         totalCleaned++;
       }
+
+      // 4. Normalize all existing photo columns (BI to BR) to =HYPERLINK("", IMAGE("https://lh3.googleusercontent.com/d/<fileId>", 1))
+      var photoCols = ["BI", "BJ", "BK", "BL", "BM", "BN", "BO", "BP", "BQ", "BR"];
+      for (var pc = 0; pc < photoCols.length; pc++) {
+        var pColName = photoCols[pc];
+        var pCell = sheet.getRange(r, colNameToIndex(pColName));
+        var pFormula = pCell.getFormula() || "";
+        var pVal = String(pCell.getValue() || "");
+        var pNote = pCell.getNote() || "";
+
+        if (pFormula) {
+          var driveMatch = pFormula.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || 
+                           pFormula.match(/\/d\/([a-zA-Z0-9_-]+)/) || 
+                           pFormula.match(/zoom=([a-zA-Z0-9_-]+)/) || 
+                           pFormula.match(/[?&]id=([a-zA-Z0-9_-]+)/) ||
+                           pNote.match(/\/d\/([a-zA-Z0-9_-]+)/) ||
+                           pNote.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/);
+          
+          if (driveMatch && driveMatch[1]) {
+            var fId = driveMatch[1];
+            var expectedFormula = '=HYPERLINK("", IMAGE("https://lh3.googleusercontent.com/d/' + fId + '", 1))';
+            if (pFormula !== expectedFormula) {
+              pCell.setFormula(expectedFormula);
+              pCell.setHorizontalAlignment("center").setVerticalAlignment("middle");
+              totalCleaned++;
+            }
+          }
+        } else if (pVal && pVal.indexOf("http") === 0) {
+          var pDriveMatch = pVal.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || pVal.match(/\/d\/([a-zA-Z0-9_-]+)/);
+          if (pDriveMatch && pDriveMatch[1]) {
+            pCell.setFormula('=HYPERLINK("", IMAGE("https://lh3.googleusercontent.com/d/' + pDriveMatch[1] + '", 1))');
+            pCell.setHorizontalAlignment("center").setVerticalAlignment("middle");
+            totalCleaned++;
+          }
+        }
+      }
       
       sheet.setRowHeight(r, 85);
     }
@@ -995,49 +1088,99 @@ function sendMail(data) {
     return ContentService.createTextOutput("Email missing recipient or link").setMimeType(ContentService.MimeType.TEXT);
   }
   
+  var isReminder = Boolean(data.isReminder || data.type === "SEND_REMINDER_MAIL");
   var link = data.link || data.responseUrl;
   var round = data.round || "1";
   var styleName = data.styleNo || data.style_number || "New Sample";
-  var subject = "Action Required: Fit Comments for Style " + styleName + " (Round " + round + ")";
+  var sampleType = data.sampleType || data.typeOfSample || "Fitting";
+  var modelName = data.modelName || "Model";
+  var sizeVal = data.size || "N/A";
+  var colorVal = data.color || "N/A";
+  var instructionsVal = data.description || "";
+  var reminderQuote = (data.reminderMessage || data.reminderQuote || "").trim();
+  if (isReminder && !reminderQuote) {
+    reminderQuote = "Just a gentle reminder — we are waiting for your Round " + round + " fit comments on Style " + styleName + ". Your quick feedback helps us stay on schedule for the next fitting stage. Thank you!";
+  }
+
+  var subject = isReminder
+    ? "Gentle Reminder: Pending Fit Comments for Style " + styleName + " (Round " + round + ")"
+    : "Action Required: Fit Comments for Style " + styleName + " (Round " + round + ")";
   
   var photoHtml = "";
   var photoUrl = data.samplePhotoUrl || data.samplePhoto || data.BI || "";
-  if (photoUrl && photoUrl.indexOf("http") === 0) {
+  if (photoUrl && photoUrl.indexOf("http") === 0 && photoUrl.indexOf("ais-dev-") === -1 && photoUrl.indexOf("/uploads/") === -1) {
     photoHtml = 
-      "<div style='text-align: center; margin: 20px 0; padding: 12px; background-color: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0;'>" +
+      "<div style='text-align: center; margin: 20px 0; padding: 14px; background-color: #f8fafc; border-radius: 10px; border: 1px solid #e2e8f0;'>" +
         "<p style='margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #64748b; font-weight: bold;'>Garment Sample Reference Photo</p>" +
-        "<a href='" + photoUrl + "' target='_blank'>" +
-          "<img src='" + photoUrl + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); object-fit: contain;' />" +
+        "<a href='" + photoUrl + "' target='_blank' style='display: inline-block;'>" +
+          "<img src='" + photoUrl + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0; object-fit: contain;' />" +
         "</a>" +
-        "<p style='margin: 8px 0 0; font-size: 11px; color: #4f46e5;'>Tap photo to view in high resolution</p>" +
+        "<p style='margin: 8px 0 0; font-size: 11px; color: #4f46e5;'>Tap photo to view in full resolution</p>" +
       "</div>";
   }
 
-  var buttonHtml = link ? 
-    ("<div style='text-align: center; margin: 25px 0;'>" +
-      "<a href='" + link + "' style='background-color: #4338ca; color: white; padding: 14px 32px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 15px; display: inline-block; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);'>Open Feedback Form</a>" +
-    "</div>" +
-    "<hr style='border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;'>" +
-    "<p style='color: #4f46e5; font-size: 12px; word-break: break-all;'>" + link + "</p>") :
-    ("<p style='color: #64748b; font-size: 13px;'>Sample has been assigned. Please coordinate with the fit technician.</p>");
+  var instructionsRow = instructionsVal
+    ? "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0; vertical-align: top; width: 140px;'>Instructions</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + instructionsVal + "</td>" +
+      "</tr>"
+    : "";
+
+  var detailsTableHtml =
+    "<table cellpadding='0' cellspacing='0' style='width: 100%; border-collapse: separate; border-spacing: 0; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; margin: 18px 0; font-size: 14px;'>" +
+      "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; width: 140px;'>Sample Type</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 500;'>" + sampleType + "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Style No</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; font-weight: 600; border-top: 1px solid #e2e8f0;'>" + styleName + "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Round</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>Round " + round + "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Size</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + sizeVal + "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Color</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + colorVal + "</td>" +
+      "</tr>" +
+      instructionsRow +
+    "</table>";
+
+  var headerBg = isReminder ? "#d97706" : "#4f46e5";
+  var headerTitle = isReminder ? "Gentle Reminder — Fit Feedback Pending" : "Fit Feedback Required";
+  var ctaBg = isReminder ? "#d97706" : "#4f46e5";
+  var ctaLabel = isReminder ? "Submit Round " + round + " Feedback Now" : "Open Feedback Form";
+  var introHtml = isReminder
+    ? "<div style='margin: 14px 0 18px; padding: 14px 16px; background-color: #fffbeb; border-left: 4px solid #d97706; border-radius: 6px; color: #78350f; font-size: 14px; line-height: 1.6; font-style: italic;'>" +
+        "&ldquo;" + reminderQuote + "&rdquo;" +
+      "</div>"
+    : "<p style='margin: 0 0 14px;'>You have a new sample fit request that requires your comments and observations:</p>";
+
+  var buttonHtml = link
+    ? "<div style='text-align: center; margin: 26px 0 20px;'>" +
+        "<a href='" + link + "' style='background-color: " + ctaBg + "; color: #ffffff; padding: 13px 30px; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;'>" + ctaLabel + "</a>" +
+      "</div>" +
+      "<hr style='border: 0; border-top: 1px solid #e2e8f0; margin: 22px 0 14px;'>" +
+      "<p style='margin: 0 0 6px; color: #64748b; font-size: 12px;'>If the button does not open, use this direct link:</p>" +
+      "<p style='margin: 0; font-size: 12px; word-break: break-all;'><a href='" + link + "' style='color: " + ctaBg + "; text-decoration: underline;'>" + link + "</a></p>"
+    : "<p style='color: #64748b; font-size: 13px;'>Sample has been assigned. Please coordinate with the fit technician.</p>";
 
   var htmlBody = 
-    "<div style='font-family: sans-serif; max-width: 600px; margin: auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;'>" +
-      "<div style='background-color: #4f46e5; padding: 25px; text-align: center; color: white;'>" +
-        "<h1 style='margin: 0; font-size: 22px; font-weight: 700;'>Fit Feedback Required</h1>" +
-        "<p style='margin: 8px 0 0; opacity: 0.9; font-size: 14px;'>Style: " + styleName + " | Round " + round + "</p>" +
+    "<div style='font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background-color: #ffffff;'>" +
+      "<div style='background-color: " + headerBg + "; padding: 24px 20px; text-align: center; color: #ffffff;'>" +
+        "<h1 style='margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.01em;'>" + headerTitle + "</h1>" +
+        "<p style='margin: 6px 0 0; opacity: 0.94; font-size: 14px;'>Style: " + styleName + " &nbsp;|&nbsp; Round " + round + "</p>" +
       "</div>" +
-      "<div style='padding: 25px; background-color: white; color: #334155; font-size: 14px; line-height: 1.6;'>\" +" +
-        "<p>Hello <strong>" + (data.modelName || "Model") + "</strong>,</p>" +
-        "<p>You have a new sample fit request that requires your comments and observations:</p>" +
+      "<div style='padding: 24px 26px; background-color: #ffffff; color: #334155; font-size: 14px; line-height: 1.6;'>" +
+        "<p style='margin: 0 0 12px;'>Hello <strong>" + modelName + "</strong>,</p>" +
+        introHtml +
         photoHtml +
-        "<ul style='background: #f8fafc; padding: 15px 20px 15px 35px; border-radius: 8px; margin: 15px 0;'>" +
-          "<li><strong>Sample Type:</strong> " + (data.sampleType || data.typeOfSample || "Fitting") + "</li>\" +" +
-          "<li><strong>Style No:</strong> " + styleName + "</li>\" +" +
-          "<li><strong>Size:</strong> " + (data.size || "N/A") + "</li>\" +" +
-          "<li><strong>Color:</strong> " + (data.color || "N/A") + "</li>\" +" +
-          (data.description ? "<li><strong>Instructions:</strong> " + data.description + "</li>" : "") +
-        "</ul>" +
+        detailsTableHtml +
         buttonHtml +
       "</div>" +
     "</div>";

@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './ui/
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Label } from './ui/label';
-import { Plus, Trash2, Send, Loader2, Info, RefreshCw, User, Copy, ExternalLink, ShieldAlert, Globe, HelpCircle, Camera, Image as ImageIcon, UploadCloud, ZoomIn, X, Check } from 'lucide-react';
+import { Plus, Trash2, Send, Loader2, Info, RefreshCw, User, Copy, ExternalLink, ShieldAlert, Globe, HelpCircle, Camera, Image as ImageIcon, UploadCloud, ZoomIn, X, Check, Pencil } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from './ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
@@ -14,7 +14,7 @@ import { getSeriesFromStyleNumber } from '../lib/series-utils';
 import { v4 as uuidv4 } from 'uuid';
 import { isValidUuid } from '../lib/models-service';
 import { saveToGoogleSheets } from '../services/googleSheetsService';
-import { compressImage, uploadImageToStorage } from '../lib/image-utils';
+import { compressImage, uploadImageToStorage, extractPhotoUrl } from '../lib/image-utils';
 import { db, auth, safeFirestoreWrite, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut } from '../lib/firebase';
 import { doc, setDoc, getDoc, getDocs, collection, query, where, serverTimestamp } from 'firebase/firestore';
 
@@ -125,29 +125,6 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     return `${fullHex.slice(0, 8)}-${fullHex.slice(8, 12)}-${fullHex.slice(12, 16)}-${fullHex.slice(16, 20)}-${fullHex.slice(20, 32)}`;
   };
 
-  const extractPhotoUrl = (source: any): string => {
-    if (!source) return '';
-    if (typeof source === 'string') {
-      const trimmed = source.trim();
-      if (trimmed.length > 5) {
-        const urlMatch = trimmed.match(/https?:\/\/[^\s"\)]+/);
-        if (urlMatch) return urlMatch[0];
-        return trimmed;
-      }
-      return '';
-    }
-    if (Array.isArray(source) && source.length > 0) {
-      const first = source[0];
-      if (typeof first === 'string' && first.trim().length > 5) {
-        const urlMatch = first.match(/https?:\/\/[^\s"\)]+/);
-        return urlMatch ? urlMatch[0] : first.trim();
-      }
-      if (first && typeof first.url === 'string') return first.url.trim();
-      if (first && typeof first.dataUrl === 'string') return first.dataUrl.trim();
-    }
-    return '';
-  };
-
   const handleImageFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -214,28 +191,36 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     }
   };
 
+  const isPreviewRunAppHost = () => {
+    if (typeof window === 'undefined') return false;
+    const host = window.location.hostname;
+    return host.endsWith('.run.app') && (host.startsWith('ais-dev-') || host.startsWith('ais-pre-'));
+  };
+
   // Listen for Auth changes (both Firebase and Supabase)
   useEffect(() => {
     let firebaseUnsub = () => {};
     if (auth) {
       // Check for redirect result when returning from Google Sign-In redirect
-      getRedirectResult(auth)
-        .then((result) => {
-          if (result?.user) {
-            setUser({
-              email: result.user.email,
-              displayName: result.user.displayName || result.user.email?.split('@')[0],
-              photoURL: result.user.photoURL,
-              provider: 'firebase'
-            });
-            toast.success("Signed in successfully with Google");
-          }
-        })
-        .catch((err) => {
-          if (err?.code === 'auth/unauthorized-domain') {
-            setDomainNoticeOpen(true);
-          }
-        });
+      if (!isPreviewRunAppHost()) {
+        getRedirectResult(auth)
+          .then((result) => {
+            if (result?.user) {
+              setUser({
+                email: result.user.email,
+                displayName: result.user.displayName || result.user.email?.split('@')[0],
+                photoURL: result.user.photoURL,
+                provider: 'firebase'
+              });
+              toast.success("Signed in successfully with Google");
+            }
+          })
+          .catch((err) => {
+            if (err?.code === 'auth/unauthorized-domain') {
+              setDomainNoticeOpen(true);
+            }
+          });
+      }
 
       firebaseUnsub = onAuthStateChanged(auth, (currentUser: any) => {
         if (currentUser) {
@@ -284,7 +269,13 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
 
   const handleLogin = async () => {
     if (!auth) {
-      toast.error("Firebase Auth is not initialized.");
+      setDomainNoticeOpen(true);
+      toast.info("Use Instant Admin Sign In below to continue.");
+      return;
+    }
+    if (isPreviewRunAppHost()) {
+      setDomainNoticeOpen(true);
+      toast.info("Google sign-in popup isn't available on this preview URL. Click 'Continue as Admin' below to sign in.");
       return;
     }
     const provider = new GoogleAuthProvider();
@@ -293,37 +284,25 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       toast.success("Signed in successfully with Google");
       setDomainNoticeOpen(false);
     } catch (error: any) {
-      console.error("Firebase Login failed:", error);
-      if (error.code === 'auth/unauthorized-domain') {
-        const guestUser = {
-          email: 'admin@fitcomment.com',
-          displayName: 'Admin User',
-          provider: 'guest'
-        };
-        setUser(guestUser);
-        localStorage.setItem('app_guest_user', JSON.stringify(guestUser));
+      if (error?.code === 'auth/unauthorized-domain' || error?.code === 'auth/operation-not-supported-in-this-environment') {
         setDomainNoticeOpen(true);
-        toast.warning(`Domain (${window.location.hostname}) is not authorized in Firebase Console. Switched to Instant Admin Mode for testing.`);
-      } else if (error.code === 'auth/popup-blocked' || error.code === 'auth/cancelled-popup-request') {
+        toast.info("Google sign-in is not authorized for this domain. Use Instant Admin Sign In below.");
+      } else if (error?.code === 'auth/popup-blocked' || error?.code === 'auth/cancelled-popup-request') {
         toast.info("Popup blocked. Attempting redirect sign-in...");
         try {
           await signInWithRedirect(auth, provider);
         } catch (redirectErr: any) {
-          console.error("Redirect login error:", redirectErr);
-          if (redirectErr.code === 'auth/unauthorized-domain') {
-            const guestUser = {
-              email: 'admin@fitcomment.com',
-              displayName: 'Admin User',
-              provider: 'guest'
-            };
-            setUser(guestUser);
-            localStorage.setItem('app_guest_user', JSON.stringify(guestUser));
+          if (redirectErr?.code === 'auth/unauthorized-domain') {
             setDomainNoticeOpen(true);
-            toast.warning(`Domain (${window.location.hostname}) is not authorized in Firebase Console. Switched to Instant Admin Mode for testing.`);
+            toast.info("Google sign-in is not authorized for this domain. Use Instant Admin Sign In below.");
+          } else {
+            toast.error("Could not sign in with Google. Use Instant Admin Sign In below.");
           }
         }
+      } else if (error?.code === 'auth/popup-closed-by-user') {
+        // User closed popup intentionally; no error needed
       } else {
-        toast.error("Could not sign in with Google: " + (error.message || "Unknown error"));
+        toast.error("Could not sign in with Google: " + (error?.message || "Unknown error"));
       }
     }
   };
@@ -448,7 +427,44 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         setTypeOfSample(finalSub.type_of_sample || '');
         setStyleNo(finalSub.style_number || '');
         setDescription(finalSub.description || '');
-        const photo = extractPhotoUrl(finalSub.sample_photo_url) || extractPhotoUrl(finalSub.sample_photo) || extractPhotoUrl(finalSub.attachments);
+        let photo = extractPhotoUrl(finalSub.sample_photo_url) || extractPhotoUrl(finalSub.sample_photo) || extractPhotoUrl(finalSub.attachments);
+        
+        // If photo is missing or was saved as an ephemeral dev URL, check Google Sheets for the true Google Drive photo
+        if (!photo || photo.includes('ais-dev-') || photo.includes('/uploads/samples_')) {
+          try {
+            const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
+            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
+            for (const tab of tabs) {
+              try {
+                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
+                const text = await res.text();
+                const json = JSON.parse(text.substring(47).slice(0, -2));
+                const rows = json.table?.rows || [];
+                for (const r of rows) {
+                  const getCellVal = (c: any) => (c && (c.v !== null && c.v !== undefined ? String(c.v) : String(c.f || ''))) || '';
+                  const cells = (r.c || []).map((cell: any) => getCellVal(cell));
+                  const matchStyle = finalSub?.style_number && cells[3] && cells[3].trim().toLowerCase() === finalSub.style_number.trim().toLowerCase();
+                  if (matchStyle) {
+                    const sampleCols = [60, 62, 64, 66, 68, 50, 59];
+                    for (const cIdx of sampleCols) {
+                      if (r.c && r.c[cIdx]) {
+                        const cellObj = r.c[cIdx];
+                        const extracted = extractPhotoUrl(cellObj.v) || extractPhotoUrl(cellObj.f);
+                        if (extracted && extracted.includes('lh3.googleusercontent.com')) {
+                          photo = extracted;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  if (photo && photo.includes('lh3.googleusercontent.com')) break;
+                }
+                if (photo && photo.includes('lh3.googleusercontent.com')) break;
+              } catch (_) {}
+            }
+          } catch (_) {}
+        }
+
         if (photo) {
           setSamplePhotoUrl(photo);
         }
@@ -512,6 +528,10 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         
         if (mappedAssignments.length > 0) {
           setAssignments(mappedAssignments);
+          const firstColor = mappedAssignments[0].color || '';
+          const firstSize = mappedAssignments[0].size || '';
+          if (firstColor) setSharedColor(firstColor);
+          if (firstSize) setSharedSize(firstSize);
         }
       } else {
         console.warn("No assignments found for submission ID:", id);
@@ -651,11 +671,14 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       const userEmail = currentUser?.email || 'admin@fitcomment.com'; 
       const userName = currentUser?.displayName || userEmail;
 
-      // Upload sample photo to storage if a new blob was selected
+      // Keep base64 string if present so Google Drive upload in Apps Script has direct binary access
+      const photoBase64 = samplePhotoUrl && samplePhotoUrl.startsWith('data:image') ? samplePhotoUrl : '';
+
+      // Upload sample photo to storage if a new blob was selected (prioritizes Google Drive via Apps Script)
       let finalPhotoUrl = samplePhotoUrl;
       if (samplePhotoBlob) {
         try {
-          const filePath = `samples/sample_${submissionId}_r${currentRound}_${Date.now()}.jpg`;
+          const filePath = `${styleNo || 'sample'}_r${currentRound}_${Date.now()}`;
           const uploadedUrl = await uploadImageToStorage(samplePhotoBlob, filePath);
           if (uploadedUrl) {
             finalPhotoUrl = uploadedUrl;
@@ -667,10 +690,12 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       }
 
       const assignmentsWithLinks = validAssignments.map(a => {
-        // Ensure the ID is deterministic based on current submission and model email
-        // This forces merging in the database and Google Sheets
-        const finalAId = getDeterministicId(submissionId!, a.modelEmail);
-        const photoParam = (finalPhotoUrl && finalPhotoUrl.startsWith('http')) ? `&samplePhoto=${encodeURIComponent(finalPhotoUrl)}` : '';
+        // Use existing assignment ID if available, otherwise deterministic ID
+        // This guarantees updating the exact same row in database and Google Sheets (Column AX)
+        const finalAId = a.id || getDeterministicId(submissionId!, a.modelEmail);
+        // Only pass samplePhoto URL parameter if it is a real permanent link (Google Drive / Supabase)
+        const isPermLink = finalPhotoUrl && (finalPhotoUrl.includes('googleusercontent.com') || finalPhotoUrl.includes('drive.google.com') || finalPhotoUrl.includes('supabase'));
+        const photoParam = isPermLink ? `&samplePhoto=${encodeURIComponent(finalPhotoUrl)}` : '';
         
         const r1Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=1${photoParam}`;
         const r2Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=2${photoParam}`;
@@ -798,6 +823,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       try {
         const existingCache = localStorage.getItem('history_cache');
         let cacheList: any[] = existingCache ? JSON.parse(existingCache) : [];
+        const previousItem = cacheList.find(c => c.id === submissionId);
         const newHistItem = {
           id: submissionId,
           style_number: styleNo.trim(),
@@ -805,7 +831,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           description: description,
           series: series || 'General',
           submitted_by: userEmail,
-          created_at: new Date().toISOString(),
+          created_at: (editMode && previousItem?.created_at) ? previousItem.created_at : new Date().toISOString(),
+          sample_photo_url: finalPhotoUrl || null,
           assignments: assignmentsWithLinks.map(a => ({
             id: a.id,
             submission_id: submissionId,
@@ -874,6 +901,11 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
 
       // 3. Google Sheets Sync
       console.log(`Syncing ${assignmentsWithLinks.length} items to Google Sheets...`);
+      // Guarantee Google Sheets never receives ephemeral Cloud Run server URLs:
+      // Prefer permanent Google Drive / Supabase link, otherwise send base64 so Apps Script uploads directly to Drive!
+      const isGoogleDrivePhoto = finalPhotoUrl && (finalPhotoUrl.includes('googleusercontent.com') || finalPhotoUrl.includes('drive.google.com') || finalPhotoUrl.includes('supabase'));
+      const safePhotoPayload = isGoogleDrivePhoto ? finalPhotoUrl : (photoBase64 || (finalPhotoUrl && !finalPhotoUrl.includes('ais-dev-') && !finalPhotoUrl.includes('/uploads/') ? finalPhotoUrl : ''));
+
       const results = await Promise.all(assignmentsWithLinks.map(async (a) => {
         const currentLink = currentRound === '2' ? a.r2Link : (currentRound === '3' ? a.r3Link : (currentRound === '4' ? a.r4Link : (currentRound === '5' ? a.r5Link : a.r1Link)));
         
@@ -904,19 +936,21 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           ...(currentRound === '1' ? { "G": a.color || "", "H": a.givenForFitDate || "" } : {}),
           ...(currentRound === '2' ? { "O": a.color || "", "P": a.givenForFitDate || "" } : {}),
           ...(currentRound === '3' ? { "W": a.color || "", "X": a.givenForFitDate || "" } : {}),
+          ...(currentRound === '4' ? { "AE": a.color || "", "AF": a.givenForFitDate || "" } : {}),
+          ...(currentRound === '5' ? { "AM": a.color || "", "AN": a.givenForFitDate || "" } : {}),
           link: currentLink,
           responseUrl: currentLink,
           tabName: series || "General",
-          triggerEmail: true,
-          samplePhoto: finalPhotoUrl || "",
-          samplePhotoUrl: finalPhotoUrl || "",
-          sample_photo_url: finalPhotoUrl || "",
-          samplePhotoBase64: (finalPhotoUrl && finalPhotoUrl.startsWith('data:image')) ? finalPhotoUrl : "",
-          ...(currentRound === '1' ? { "BI": finalPhotoUrl || "" } : {}),
-          ...(currentRound === '2' ? { "BK": finalPhotoUrl || "" } : {}),
-          ...(currentRound === '3' ? { "BM": finalPhotoUrl || "" } : {}),
-          ...(currentRound === '4' ? { "BO": finalPhotoUrl || "" } : {}),
-          ...(currentRound === '5' ? { "BQ": finalPhotoUrl || "" } : {}),
+          triggerEmail: !editMode, // NEVER re-email models when designer is editing an existing submission
+          samplePhoto: safePhotoPayload || "",
+          samplePhotoUrl: safePhotoPayload || "",
+          sample_photo_url: safePhotoPayload || "",
+          samplePhotoBase64: photoBase64 || (finalPhotoUrl && finalPhotoUrl.startsWith('data:image') ? finalPhotoUrl : ""),
+          ...(currentRound === '1' ? { "BI": safePhotoPayload || "" } : {}),
+          ...(currentRound === '2' ? { "BK": safePhotoPayload || "" } : {}),
+          ...(currentRound === '3' ? { "BM": safePhotoPayload || "" } : {}),
+          ...(currentRound === '4' ? { "BO": safePhotoPayload || "" } : {}),
+          ...(currentRound === '5' ? { "BQ": safePhotoPayload || "" } : {}),
           senderEmail: userEmail,
           senderName: userName,
           timestamp: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
@@ -953,18 +987,20 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       if (!allSuccess) {
         const isAuthErr = results.some(r => r.isUnauthorized || r.status === 401);
         if (isAuthErr) {
-          toast.error("Google Sheets & Mail 401 Unauthorized: Apps Script me 'Who has access' ko 'Anyone' karein. Header me 'Google Sheet & Mail' button dabayein.", { duration: 10000 });
+          toast.error("Google Sheets 401 Unauthorized: Apps Script me 'Who has access' ko 'Anyone' karein. Header me 'Google Sheet & Mail' button dabayein.", { duration: 10000 });
         }
         return editMode 
-          ? `Round ${currentRound} Saved in Supabase (Google Sheet & Email sync failed)` 
-          : "Saved in Supabase! (Google Sheet & Email sync failed - check header button)";
+          ? `Submission updated in Supabase (Google Sheet sync failed)` 
+          : "Saved in Supabase! (Google Sheet sync failed - check header button)";
       }
       
-      return editMode ? `Round ${currentRound} Updated!` : "Form Submitted successfully!";
+      return editMode 
+        ? `Submission Updated! (Supabase & Google Sheet row updated. No re-email sent to models.)` 
+        : "Form Submitted successfully!";
     })();
 
     toast.promise(submissionPromise, {
-      loading: editMode ? `Updating and notifying models for Round ${currentRound}...` : 'Submitting and sending emails...',
+      loading: editMode ? `Updating submission in Supabase & Google Sheet row...` : 'Submitting and sending emails...',
       success: (msg) => msg,
       error: (err) => `Error: ${err.message || 'Unknown failure'}`
     });
@@ -1172,57 +1208,37 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       )}
 
       {/* Auth Section */}
-      <Card className="shadow-sm border-primary/20 bg-primary/5">
-        <CardContent className="py-4 flex flex-col md:flex-row items-center justify-between gap-4">
+      <Card className="border border-slate-200/90 shadow-2xs bg-white rounded-xl">
+        <CardContent className="py-3 px-5 flex flex-col md:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             {user ? (
               <>
-                <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center text-primary font-bold">
+                <div className="h-9 w-9 rounded-full bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-700 font-bold text-sm">
                   {user.displayName?.[0] || user.email?.[0] || 'U'}
                 </div>
                 <div>
-                  <p className="text-sm font-medium text-slate-900">Signed in as {user.displayName || 'Authorized Admin'}</p>
-                  <p className="text-[10px] text-slate-500">Notifications will be sent using: {user.email}</p>
+                  <p className="text-sm font-semibold text-slate-900">Signed in as {user.displayName || 'Authorized Admin'}</p>
+                  <p className="text-xs text-slate-500">Sender email: {user.email}</p>
                 </div>
               </>
             ) : (
               <>
-                <div className="h-10 w-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-400">
-                  <Info className="w-5 h-5" />
+                <div className="h-9 w-9 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                  <Info className="w-4 h-4" />
                 </div>
-                <div>
-                  <p className="text-sm font-medium text-slate-900">Admin Authentication</p>
-                  <p className="text-[10px] text-slate-500">Sign in to send notifications from your name and track your submissions.</p>
-                </div>
+                <p className="text-sm font-semibold text-slate-900">Admin Authentication</p>
               </>
             )}
           </div>
           <div className="flex items-center gap-2">
-            {!user && (
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={() => setDomainNoticeOpen(!domainNoticeOpen)} 
-                className="h-8 text-xs text-slate-600 hover:bg-slate-200/50 gap-1"
-                title="Domain Authorization Info"
-              >
-                <HelpCircle className="w-3.5 h-3.5" />
-                <span>Domain Info</span>
-              </Button>
-            )}
             {user ? (
-              <Button variant="outline" size="sm" onClick={handleLogout} className="h-8 text-[11px]">Sign Out</Button>
+              <Button variant="outline" size="sm" onClick={handleLogout} className="h-8 text-xs border-slate-200">Sign Out</Button>
             ) : (
               <div className="flex items-center gap-2">
-                <Button onClick={handleLogin} size="sm" className="h-9 px-3 font-medium text-xs">
+                <Button onClick={handleLogin} size="sm" className="h-8 px-3 font-medium text-xs">
                   Sign in with Google
                 </Button>
-                {supabaseUrl && supabaseAnonKey && (
-                  <Button onClick={handleSupabaseLogin} variant="outline" size="sm" className="h-9 px-3 text-xs">
-                    Via Supabase
-                  </Button>
-                )}
-                <Button onClick={() => setDomainNoticeOpen(!domainNoticeOpen)} variant="secondary" size="sm" className="h-9 px-3 text-xs">
+                <Button onClick={() => setDomainNoticeOpen(!domainNoticeOpen)} variant="secondary" size="sm" className="h-8 px-3 text-xs">
                   Quick Sign In
                 </Button>
               </div>
@@ -1231,100 +1247,44 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         </CardContent>
       </Card>
 
-      {/* Domain Authorization Guide & Quick Sign In */}
+      {/* Instant Admin Sign In */}
       {domainNoticeOpen && (
-        <Card className="border-amber-300 bg-amber-50/90 text-amber-950 shadow-md transition-all animate-in fade-in slide-in-from-top-2">
-          <CardHeader className="pb-2 pt-4 flex flex-row items-center justify-between">
-            <div className="flex items-center gap-2 font-medium text-sm text-amber-900">
-              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>Admin Sign In & Domain Authorization</span>
+        <Card className="border border-slate-200 bg-white shadow-sm rounded-xl transition-all animate-in fade-in slide-in-from-top-2">
+          <CardContent className="p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-900 text-xs flex items-center gap-1.5">
+                <User className="w-3.5 h-3.5 text-primary" /> Instant Admin Sign In (No Setup Required)
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setDomainNoticeOpen(false)}
+                className="h-6 w-6 p-0 text-slate-500 hover:bg-slate-100 rounded-full"
+                aria-label="Close quick sign in"
+              >
+                ✕
+              </Button>
             </div>
-            <Button 
-              variant="ghost" 
-              size="sm" 
-              onClick={() => setDomainNoticeOpen(false)}
-              className="h-6 w-6 p-0 text-amber-800 hover:bg-amber-200/60 rounded-full"
-            >
-              ✕
-            </Button>
-          </CardHeader>
-          <CardContent className="space-y-4 text-xs text-slate-700">
-            {/* Quick Email Sign-In Option */}
-            <div className="bg-white p-3.5 rounded-lg border border-amber-200 shadow-2xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-900 text-xs flex items-center gap-1.5">
-                  <User className="w-3.5 h-3.5 text-primary" /> Instant Admin Sign In (No Setup Required)
-                </span>
-                <span className="text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-medium">Recommended</span>
-              </div>
-              <p className="text-[11px] text-slate-600 leading-normal">
-                Enter your admin email below to sign in instantly and start submitting fit comments without needing to whitelist this sandbox domain in Google Firebase Console.
-              </p>
-              <form onSubmit={handleQuickSignIn} className="flex flex-col sm:flex-row gap-2 pt-1">
-                <Input
-                  type="email"
-                  placeholder="admin@example.com"
-                  value={guestEmailInput}
-                  onChange={(e) => setGuestEmailInput(e.target.value)}
-                  className="h-8 text-xs bg-slate-50 border-slate-300 flex-1"
-                  required
-                />
-                <Input
-                  type="text"
-                  placeholder="Display Name"
-                  value={guestNameInput}
-                  onChange={(e) => setGuestNameInput(e.target.value)}
-                  className="h-8 text-xs bg-slate-50 border-slate-300 w-full sm:w-32"
-                />
-                <Button type="submit" size="sm" className="h-8 text-xs px-4 shrink-0 font-medium bg-emerald-600 hover:bg-emerald-700 text-white">
-                  Continue as Admin
-                </Button>
-              </form>
-            </div>
-
-            <div className="border-t border-amber-200/80 pt-3 space-y-2">
-              <p className="leading-relaxed text-[11px] font-medium text-amber-900">
-                Or enable Google OAuth popup sign-in by adding this current app domain to authorized origins:
-              </p>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 bg-white border border-amber-200 rounded-lg shadow-2xs font-mono text-slate-800">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Globe className="w-4 h-4 text-slate-500 shrink-0" />
-                  <span className="truncate font-semibold text-xs">{typeof window !== 'undefined' ? window.location.hostname : ''}</span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-xs gap-1.5 border-amber-300 bg-amber-50 hover:bg-amber-100 shrink-0"
-                  onClick={() => {
-                    if (typeof window !== 'undefined') {
-                      navigator.clipboard.writeText(window.location.hostname);
-                      toast.success("Domain copied: " + window.location.hostname);
-                    }
-                  }}
-                >
-                  <Copy className="w-3.5 h-3.5 text-amber-700" />
-                  <span>Copy Domain</span>
-                </Button>
-              </div>
-              <div className="grid sm:grid-cols-2 gap-3 text-[11px] text-slate-600 pt-1">
-                <div className="bg-amber-100/50 p-2.5 rounded-md space-y-1">
-                  <p className="font-semibold text-slate-800">Option 1: Firebase Console</p>
-                  <ol className="list-decimal list-inside space-y-0.5">
-                    <li>Open <a href="https://console.firebase.google.com/project/fit-comment-soie/authentication/settings" target="_blank" rel="noopener noreferrer" className="underline font-semibold text-primary hover:text-primary/80 inline-flex items-center gap-0.5">Firebase Console <ExternalLink className="w-3 h-3" /></a></li>
-                    <li>Go to <strong>Authentication → Settings → Authorized Domains</strong></li>
-                    <li>Click <strong>Add domain</strong> and paste <code>{typeof window !== 'undefined' ? window.location.hostname : ''}</code></li>
-                  </ol>
-                </div>
-                <div className="bg-amber-100/50 p-2.5 rounded-md space-y-1">
-                  <p className="font-semibold text-slate-800">Option 2: Supabase Auth</p>
-                  <ol className="list-decimal list-inside space-y-0.5">
-                    <li>Open your <a href="https://supabase.com/dashboard" target="_blank" rel="noopener noreferrer" className="underline font-semibold text-primary hover:text-primary/80 inline-flex items-center gap-0.5">Supabase Dashboard <ExternalLink className="w-3 h-3" /></a></li>
-                    <li>Go to <strong>Authentication → URL Configuration</strong></li>
-                    <li>Add <code>{typeof window !== 'undefined' ? window.location.origin : ''}</code> to <strong>Redirect URLs</strong></li>
-                  </ol>
-                </div>
-              </div>
-            </div>
+            <form onSubmit={handleQuickSignIn} className="flex flex-col sm:flex-row gap-2">
+              <Input
+                type="email"
+                placeholder="admin@example.com"
+                value={guestEmailInput}
+                onChange={(e) => setGuestEmailInput(e.target.value)}
+                className="h-8 text-xs bg-slate-50 border-slate-300 flex-1"
+                required
+              />
+              <Input
+                type="text"
+                placeholder="Display Name"
+                value={guestNameInput}
+                onChange={(e) => setGuestNameInput(e.target.value)}
+                className="h-8 text-xs bg-slate-50 border-slate-300 w-full sm:w-32"
+              />
+              <Button type="submit" size="sm" className="h-8 text-xs px-4 shrink-0 font-medium bg-emerald-600 hover:bg-emerald-700 text-white">
+                Continue as Admin
+              </Button>
+            </form>
           </CardContent>
         </Card>
       )}
@@ -1336,69 +1296,117 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
             <p className="text-slate-600 font-medium animate-pulse">Loading previous round data...</p>
           </div>
         )}
-        {/* Sample Type Card - Hidden in Edit Mode for focus */}
-        {!editMode && (
-          <Card className="shadow-sm">
-            <CardContent className="pt-6">
-              <div className="space-y-4">
-                <Label className="text-base font-normal text-slate-900">
+
+        {/* Clear Edit Mode Status Banner */}
+        {editMode && (
+          <div className="p-4 bg-indigo-50/90 border-2 border-indigo-200 rounded-xl text-indigo-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xs">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 font-bold text-sm text-indigo-900">
+                <span className="p-1 rounded-md bg-indigo-200 text-indigo-800">
+                  <Pencil className="w-3.5 h-3.5" />
+                </span>
+                <span>Editing Existing Submission: Style {styleNo || existingSubmissionId} (Round {currentRound})</span>
+              </div>
+              <p className="text-xs text-indigo-700 leading-relaxed">
+                You can change <strong>Size</strong>, <strong>Color</strong>, <strong>Instructions</strong>, or <strong>Sample Photo</strong>. When saved, the existing record updates in Supabase & Google Sheets. <strong>Models will NOT receive a new email</strong>; they will automatically see your updated details in their existing feedback link.
+              </p>
+            </div>
+            <Button 
+              type="button" 
+              variant="outline" 
+              size="sm" 
+              className="h-8 text-xs bg-white text-slate-700 border-indigo-300 hover:bg-indigo-100 hover:text-indigo-900 font-medium shrink-0 shadow-2xs"
+              onClick={() => {
+                const url = new URL(window.location.href);
+                url.searchParams.delete('mode');
+                url.searchParams.delete('submissionId');
+                url.searchParams.delete('round');
+                window.history.pushState({}, '', url);
+                window.location.href = window.location.pathname;
+              }}
+            >
+              Exit Edit Mode
+            </Button>
+          </div>
+        )}
+
+        {/* Unified Style & Sample Specifications Card */}
+        <Card className="border border-slate-300/90 shadow-xs rounded-xl overflow-hidden bg-white">
+          <CardHeader className="py-3 px-6 bg-[#3b3437] border-b border-[#2c2629]">
+            <CardTitle className="text-sm font-semibold text-white tracking-tight">
+              Style &amp; Sample Specifications
+            </CardTitle>
+            <CardDescription className="text-xs text-[#f3d4d7]">
+              Enter garment details and fit evaluation instructions for this sample request.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="p-6 space-y-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-semibold text-slate-700">
                   Type of Sample <span className="text-destructive ml-0.5">*</span>
                 </Label>
-                <Input 
-                  placeholder="e.g. Proto / Fit / PPS" 
-                  value={typeOfSample} 
+                <Input
+                  placeholder="e.g. Proto / Fit / PPS / Long Sleeve T-Shirt"
+                  value={typeOfSample}
                   onChange={e => setTypeOfSample(e.target.value)}
-                  className="border-0 border-b border-slate-200 rounded-none px-0 focus-visible:ring-0 focus-visible:border-primary transition-all bg-transparent h-10 text-base shadow-none"
+                  className="h-10 text-sm bg-white border-slate-200 focus-visible:border-indigo-500 placeholder:text-slate-400/60 placeholder:font-normal placeholder:text-xs"
                   required
                 />
               </div>
-            </CardContent>
-          </Card>
-        )}
 
-        {/* Style No Card - Read only in Edit Mode */}
-        <Card className="shadow-sm">
-          <CardContent className="pt-6">
-            <div className="space-y-4">
-              <Label className="text-base font-normal text-slate-900">
-                Style Number <span className="text-destructive ml-0.5">*</span>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs font-semibold text-slate-700">
+                    Style Number <span className="text-destructive ml-0.5">*</span>
+                  </Label>
+                  {styleNo && !editMode && (
+                    <span className="text-[11px] text-slate-500">
+                      Sheet Tab: <strong className="text-indigo-700">{getSeriesFromStyleNumber(styleNo) || 'General'}</strong>
+                    </span>
+                  )}
+                </div>
+                <Input
+                  placeholder="e.g. AT-101 (Active wear), LW-101 (LW), SW-101 (SW)"
+                  value={styleNo}
+                  onChange={e => setStyleNo(e.target.value)}
+                  readOnly={editMode}
+                  className={`h-10 text-sm font-mono bg-white border-slate-200 focus-visible:border-indigo-500 placeholder:font-sans placeholder:text-slate-400/60 placeholder:font-normal placeholder:text-xs ${editMode ? 'bg-slate-50 text-slate-600 font-semibold' : ''}`}
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold text-slate-700">
+                Instructions / Description <span className="text-destructive ml-0.5">*</span>
               </Label>
-              <Input 
-                placeholder="e.g. AT-101 (Active wear), LW-101 (LW), SW-101 (SW)" 
-                value={styleNo} 
-                onChange={e => setStyleNo(e.target.value)}
-                readOnly={editMode}
-                className={`border-0 border-b border-slate-200 rounded-none px-0 focus-visible:ring-0 focus-visible:border-primary transition-all bg-transparent h-10 text-base shadow-none ${editMode ? 'opacity-70 font-semibold' : ''}`}
+              <textarea
+                rows={3}
+                placeholder="Enter specific fit instructions, fabric notes, or measurement checks..."
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 placeholder:text-slate-400/60 placeholder:font-normal placeholder:text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/20 focus-visible:border-indigo-500 transition-colors resize-none"
+                value={description}
+                onChange={e => setDescription(e.target.value)}
                 required
               />
-              {styleNo && !editMode && (
-                <p className="text-[10px] text-slate-400 italic mt-1">
-                  Will be saved in Sheet Tab: <span className="text-primary font-medium">{getSeriesFromStyleNumber(styleNo) || "General"}</span>
-                </p>
-              )}
             </div>
           </CardContent>
         </Card>
 
         {/* Sample Garment Photo / Attachment Card */}
-        <Card className="shadow-sm border-slate-200">
-          <CardHeader className="py-4 px-6 bg-slate-50/50 border-b flex flex-row items-center justify-between">
-            <div className="space-y-0.5">
-              <CardTitle className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                <Camera className="w-4 h-4 text-indigo-600" />
-                Sample Garment Photo / Attachment
-              </CardTitle>
-              <CardDescription className="text-xs text-slate-500">
-                Attach photo of sample garment. Models will see this reference photo in their feedback form, and it will be saved to Google Sheet & Drive.
-              </CardDescription>
-            </div>
+        <Card className="border border-slate-300/90 shadow-xs rounded-xl overflow-hidden bg-white">
+          <CardHeader className="py-2.5 px-5 bg-[#3b3437] border-b border-[#2c2629] flex flex-row items-center justify-between">
+            <CardTitle className="text-sm font-semibold text-white flex items-center gap-2 tracking-tight">
+              <Camera className="w-4 h-4 text-[#efa4a9]" />
+              Sample Garment Photo / Attachment
+            </CardTitle>
             {samplePhotoUrl && (
-              <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 gap-1 text-[11px]">
+              <Badge variant="outline" className="bg-emerald-500/20 text-emerald-100 border-emerald-400/40 gap-1 text-[11px]">
                 <Check className="w-3 h-3" /> Attached {samplePhotoSizeKb ? `(${samplePhotoSizeKb} KB)` : ''}
               </Badge>
             )}
           </CardHeader>
-          <CardContent className="p-6">
+          <CardContent className="p-3.5 sm:px-5">
             {/* Native file inputs for Camera and Gallery (sr-only ensures native OS mobile camera/gallery triggers) */}
             <input
               id="admin-sample-camera-input"
@@ -1421,10 +1429,10 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
             />
 
             {samplePhotoUrl ? (
-              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 p-4 rounded-xl border border-indigo-100 bg-indigo-50/20">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 p-3 rounded-lg border border-indigo-100 bg-indigo-50/20">
                 <div 
                   onClick={() => setPreviewPhotoModalOpen(true)}
-                  className="relative group rounded-lg overflow-hidden border border-slate-200 bg-white h-28 w-28 shrink-0 cursor-pointer shadow-xs hover:shadow-md transition-all flex items-center justify-center"
+                  className="relative group rounded-lg overflow-hidden border border-slate-200 bg-white h-16 w-16 shrink-0 cursor-pointer shadow-2xs hover:shadow-sm transition-all flex items-center justify-center"
                 >
                   <img 
                     src={samplePhotoUrl} 
@@ -1432,49 +1440,46 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                     className="h-full w-full object-cover object-center group-hover:scale-105 transition-transform duration-200"
                   />
                   <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
-                    <ZoomIn className="w-5 h-5" />
+                    <ZoomIn className="w-4 h-4" />
                   </div>
                 </div>
 
-                <div className="space-y-2 flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-800">Garment Sample Photo Attached</span>
+                <div className="flex-1 min-w-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 w-full">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xs font-semibold text-slate-800 truncate">Garment Sample Photo Ready</span>
                     {samplePhotoSizeKb > 0 && (
-                      <Badge variant="secondary" className="text-[10px] bg-slate-100">
-                        {samplePhotoSizeKb} KB (Optimized)
-                      </Badge>
+                      <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                        ({samplePhotoSizeKb} KB)
+                      </span>
                     )}
                   </div>
-                  <p className="text-xs text-slate-500">
-                    This photo is ready and will be synced with this style assignment across models and Google Sheets.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="h-8 text-xs gap-1.5 bg-white hover:bg-slate-50"
+                      className="h-8 text-xs gap-1.5 bg-white hover:bg-slate-50 px-2.5"
                       onClick={() => setPreviewPhotoModalOpen(true)}
                     >
                       <ZoomIn className="w-3.5 h-3.5 text-indigo-600" />
-                      View Full Size
+                      Preview
                     </Button>
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="h-8 text-xs gap-1.5 bg-white hover:bg-slate-50"
+                      className="h-8 text-xs gap-1.5 bg-white hover:bg-slate-50 px-2.5"
                       onClick={() => galleryInputRef.current?.click()}
                       disabled={isCompressingSample}
                     >
                       <ImageIcon className="w-3.5 h-3.5 text-slate-600" />
-                      Replace Photo
+                      Replace
                     </Button>
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-8 text-xs text-destructive hover:bg-destructive/10 gap-1.5"
+                      className="h-8 text-xs text-destructive hover:bg-destructive/10 gap-1 px-2"
                       onClick={handleRemoveSamplePhoto}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1485,7 +1490,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
               </div>
             ) : (
               <div 
-                className="border-2 border-dashed border-slate-200 hover:border-indigo-400 rounded-xl p-6 text-center transition-all bg-slate-50/50 hover:bg-indigo-50/10 cursor-pointer"
+                className="border border-dashed border-slate-300 hover:border-indigo-400 rounded-lg px-4 py-3 transition-all bg-slate-50/60 hover:bg-indigo-50/15 cursor-pointer flex flex-col sm:flex-row items-center justify-between gap-3"
                 onClick={() => galleryInputRef.current?.click()}
                 onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
                 onDrop={(e) => {
@@ -1500,35 +1505,39 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                   }
                 }}
               >
-                <div className="mx-auto w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mb-3">
-                  <UploadCloud className="w-6 h-6" />
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                    <UploadCloud className="w-4 h-4" />
+                  </div>
+                  <div className="text-left min-w-0">
+                    <h4 className="text-xs font-semibold text-slate-800">
+                      {isCompressingSample ? "Compressing & Optimizing Photo..." : "Add Sample Garment Photo"}
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Drop image here, take a live photo, or choose from files
+                    </p>
+                  </div>
                 </div>
-                <h4 className="text-sm font-semibold text-slate-800">
-                  {isCompressingSample ? "Compressing & Optimizing Photo..." : "Add Sample Garment Photo"}
-                </h4>
-                <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                  Take a live photo of the sample garment or choose from your device. Photos are automatically compressed for high-speed loading.
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-3 mt-4">
+                <div className="flex flex-wrap items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
                   <label
                     htmlFor="admin-sample-camera-input"
-                    className="inline-flex items-center justify-center h-10 px-4 text-xs font-semibold gap-2 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer active:scale-95 transition-transform select-none"
+                    className="inline-flex items-center justify-center h-8 px-3 text-xs font-semibold gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs cursor-pointer active:scale-95 transition-transform select-none whitespace-nowrap"
                     onClick={() => {
                       try { cameraInputRef.current?.click(); } catch (_) {}
                     }}
                   >
-                    <Camera className="w-4 h-4" />
-                    Take Photo (Camera)
+                    <Camera className="w-3.5 h-3.5" />
+                    Take Photo
                   </label>
                   <label
                     htmlFor="admin-sample-gallery-input"
-                    className="inline-flex items-center justify-center h-10 px-4 text-xs font-semibold gap-2 rounded-md bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 shadow-xs cursor-pointer active:scale-95 transition-transform select-none"
+                    className="inline-flex items-center justify-center h-8 px-3 text-xs font-semibold gap-1.5 rounded-md bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 shadow-2xs cursor-pointer active:scale-95 transition-transform select-none whitespace-nowrap"
                     onClick={() => {
                       try { galleryInputRef.current?.click(); } catch (_) {}
                     }}
                   >
-                    <ImageIcon className="w-4 h-4 text-slate-600" />
-                    Upload from Gallery / Files
+                    <ImageIcon className="w-3.5 h-3.5 text-slate-600" />
+                    Gallery / Files
                   </label>
                 </div>
               </div>
@@ -1537,27 +1546,22 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         </Card>
 
       {/* Assignment Section - Show model selector always */}
-      <div className="space-y-4 pt-2">
-        <Card className="shadow-sm border-dashed border-2 bg-slate-50/30">
-          <CardHeader className="py-4 px-6 pb-2">
-            <CardTitle className="text-sm font-medium text-slate-700 flex items-center gap-2">
-              <User className="w-4 h-4 text-primary" />
+      <div className="space-y-4 pt-1">
+        <Card className="border border-slate-300/90 shadow-xs rounded-xl overflow-hidden bg-white">
+          <CardHeader className="py-2.5 px-5 bg-[#3b3437] border-b border-[#2c2629]">
+            <CardTitle className="text-sm font-semibold text-white flex items-center gap-2 tracking-tight">
+              <User className="w-4 h-4 text-[#efa4a9]" />
               {editMode ? `Add Models for Round ${currentRound}` : 'Select Models for Assignment'}
             </CardTitle>
-            <CardDescription className="text-[10px]">
-              {editMode 
-                ? "Switch models on or off. Adding new models will create a fresh entry for them starting from this round."
-                : "Click models to add or remove them from this request."}
-            </CardDescription>
           </CardHeader>
-          <CardContent className="px-6 pb-6 pt-2">
+          <CardContent className="px-5 py-3.5">
             {loadingModels ? (
-              <div className="flex items-center gap-2 py-2">
+              <div className="flex items-center gap-2 py-1.5">
                 <Loader2 className="w-3 h-3 animate-spin text-slate-400" />
-                <span className="text-[10px] text-slate-400 font-medium">Fetching model pool...</span>
+                <span className="text-[11px] text-slate-400 font-medium">Fetching model pool...</span>
               </div>
             ) : (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-1.5">
                 {modelPool.map(model => {
                   const isSelected = assignments.some(a => a.modelId === model.id);
                   return (
@@ -1565,10 +1569,10 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                       key={model.id}
                       type="button"
                       onClick={() => toggleModelSelection(model)}
-                      className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-all border flex items-center gap-1.5 ${
+                      className={`px-2.5 py-1 rounded-full text-xs font-medium transition-all border flex items-center gap-1 ${
                         isSelected 
-                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm' 
-                          : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-400 hover:text-indigo-600'
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-2xs' 
+                          : 'bg-slate-50/70 text-slate-700 border-slate-200 hover:border-indigo-400 hover:text-indigo-600 hover:bg-white'
                       }`}
                     >
                       {model.name}
@@ -1585,36 +1589,33 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         </Card>
 
           <div className="flex items-center justify-between px-1">
-            <h3 className="text-lg font-medium text-slate-800">
+            <h3 className="text-base font-semibold text-slate-800">
               {editMode ? `Round ${currentRound} Details` : 'Model Details & Assignments'}
             </h3>
             <div className="flex items-center gap-2">
-              <Badge variant="outline" className="bg-indigo-50 text-indigo-700 border-indigo-200 font-bold">
+              <span className="text-xs font-semibold text-indigo-700 tabular-nums">
                 {assignments.filter(a => a.modelId).length} Models Assigned
-              </Badge>
+              </span>
             </div>
           </div>
 
           {assignments.length > 0 && (
-            <Card className="shadow-sm border-indigo-100 bg-indigo-50/20">
-              <CardHeader className="py-4 px-6 border-b border-indigo-50 flex flex-row items-center justify-between">
-                <div>
-                  <CardTitle className="text-sm font-semibold text-indigo-800 flex items-center gap-2">
-                    <RefreshCw className="w-4 h-4" />
-                    Default Details
-                  </CardTitle>
-                  <CardDescription className="text-[10px] text-indigo-600/70">Used as starting values for new rows. Use "Apply" to update existing ones.</CardDescription>
-                </div>
+            <Card className="border border-slate-300/90 shadow-xs rounded-xl overflow-hidden bg-white">
+              <CardHeader className="py-2.5 px-5 bg-[#3b3437] border-b border-[#2c2629] flex flex-row items-center justify-between">
+                <CardTitle className="text-sm font-semibold text-white flex items-center gap-2 tracking-tight">
+                  <RefreshCw className="w-3.5 h-3.5 text-[#efa4a9]" />
+                  Default Details
+                </CardTitle>
               </CardHeader>
-              <CardContent className="px-6 py-6 pt-6">
-                <div className="grid gap-6 md:grid-cols-2">
-                  <div className="space-y-2">
+              <CardContent className="px-5 py-3.5">
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="space-y-1.5">
                     <div className="flex justify-between items-center">
-                      <Label className="text-[10px] uppercase tracking-wider font-bold text-slate-500">Default Color</Label>
+                      <Label className="text-[11px] uppercase tracking-wider font-semibold text-slate-600">Default Color</Label>
                       <button 
                         type="button" 
                         onClick={() => setAssignments(prev => prev.map(a => ({ ...a, color: sharedColor })))}
-                        className="text-[9px] font-bold text-indigo-600 hover:underline"
+                        className="text-[11px] font-semibold text-indigo-600 hover:underline"
                       >
                         Apply to All
                       </button>
@@ -1623,17 +1624,17 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                       placeholder="e.g. Navy" 
                       value={sharedColor} 
                       onChange={e => setSharedColor(e.target.value)}
-                      className="border-0 border-b border-indigo-200 rounded-none px-0 focus-visible:ring-0 shadow-none focus-visible:border-indigo-600 transition-all h-10 bg-transparent text-base font-medium"
+                      className="h-9 text-sm bg-white border-indigo-200/80 focus-visible:border-indigo-500"
                     />
                   </div>
 
-                  <div className="space-y-2">
+                  <div className="space-y-1.5">
                     <div className="flex justify-between items-center">
-                      <Label className="text-[10px] uppercase tracking-wider font-bold text-slate-500">Default Size</Label>
+                      <Label className="text-[11px] uppercase tracking-wider font-semibold text-slate-600">Default Size</Label>
                       <button 
                         type="button" 
                         onClick={() => setAssignments(prev => prev.map(a => ({ ...a, size: sharedSize })))}
-                        className="text-[9px] font-bold text-indigo-600 hover:underline"
+                        className="text-[11px] font-semibold text-indigo-600 hover:underline"
                       >
                         Apply to All
                       </button>
@@ -1642,7 +1643,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                       placeholder="e.g. Medium" 
                       value={sharedSize} 
                       onChange={e => setSharedSize(e.target.value)}
-                      className="border-0 border-b border-indigo-200 rounded-none px-0 focus-visible:ring-0 shadow-none focus-visible:border-indigo-600 transition-all h-10 bg-transparent text-base font-medium"
+                      className="h-9 text-sm bg-white border-indigo-200/80 focus-visible:border-indigo-500"
                     />
                   </div>
                 </div>
@@ -1748,27 +1749,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           </div>
         </div>
 
-        {/* Description Card */}
-        <Card className={`shadow-sm ${editMode ? 'border-primary/20' : ''}`}>
-          <CardContent className="pt-6">
-            <div className="space-y-4">
-              <Label className="text-base font-normal text-slate-900">
-                Instructions / Description <span className="text-destructive ml-0.5">*</span>
-              </Label>
-              <textarea 
-                rows={3}
-                placeholder="Enter specific instructions or details..."
-                className="w-full border-0 border-b border-slate-200 rounded-none px-0 focus-visible:outline-none focus-visible:border-primary transition-all bg-transparent text-base resize-none py-2"
-                value={description}
-                onChange={e => setDescription(e.target.value)}
-                required
-              />
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Action Buttons */}
-        <div className="flex justify-between items-center pt-8 px-1 overflow-hidden">
+        {/* Action Buttons Footer */}
+        <div className="flex justify-between items-center pt-4 px-1">
           {!editMode ? (
             showConfirmClear ? (
               <div className="flex items-center gap-2">
@@ -1803,27 +1785,26 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
             ) : (
               <Button 
                 type="button" 
-                variant="ghost" 
+                variant="outline" 
                 onClick={() => {
                   setShowConfirmClear(true);
-                  // Auto reset after 4s
                   setTimeout(() => setShowConfirmClear(false), 4000);
                 }}
-                className="text-slate-500 hover:text-slate-700 hover:bg-slate-100/50"
+                className="h-10 text-xs text-slate-600 border-slate-200 hover:bg-slate-100"
               >
-                Clear form
+                Clear Form
               </Button>
             )
           ) : <div />}
 
-          <Button type="submit" size="lg" className="px-8 h-10 font-medium" disabled={submitting}>
+          <Button type="submit" size="lg" className="px-7 h-10 text-sm font-semibold shadow-xs" disabled={submitting}>
             {submitting ? (
               <>
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                {editMode ? 'Updating...' : 'Submitting...'}
+                {editMode ? 'Saving Changes...' : 'Submitting...'}
               </>
             ) : (
-              editMode ? `Submit Round ${currentRound} & Notify Model` : 'Submit'
+              editMode ? 'Save & Update Submission (No Re-email)' : 'Submit Fit Request'
             )}
           </Button>
         </div>

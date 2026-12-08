@@ -13,8 +13,8 @@ import { toast } from 'sonner';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
 import { saveToGoogleSheets } from '../services/googleSheetsService';
 import { getSeriesFromStyleNumber } from '../lib/series-utils';
-import { compressImage, uploadImageToStorage } from '../lib/image-utils';
-import headerBannerImg from '../assets/images/lingerie_survey_header_1785743995198.jpg';
+import { compressImage, uploadImageToStorage, extractPhotoUrl } from '../lib/image-utils';
+import headerBannerImg from '../assets/images/soie_blush_header_models_1796724413168.jpg';
 
 // Helper to convert DD/MM/YYYY to YYYY-MM-DD for native HTML date controls
 const ddmmyyyyToYyyymmdd = (dateStr: string): string => {
@@ -60,38 +60,6 @@ const yyyymmddToDdmmyyyy = (dateStr: string): string => {
       return '';
     }
     return `${day}/${month}/${year}`;
-  }
-  return '';
-};
-
-// Helper to safely extract photo URL string from diverse possible formats (string, base64, array, object, or sheet formula)
-const extractPhotoUrl = (source: any): string => {
-  if (!source) return '';
-  if (typeof source === 'string') {
-    const trimmed = source.trim();
-    if (trimmed.length > 5) {
-      // If it contains a formula like =HYPERLINK("...", IMAGE("..."))
-      const urlMatch = trimmed.match(/https?:\/\/[^\s"\)]+/);
-      if (urlMatch) return urlMatch[0];
-      return trimmed;
-    }
-    return '';
-  }
-  if (Array.isArray(source) && source.length > 0) {
-    const first = source[0];
-    if (typeof first === 'string' && first.trim().length > 5) {
-      const urlMatch = first.match(/https?:\/\/[^\s"\)]+/);
-      return urlMatch ? urlMatch[0] : first.trim();
-    }
-    if (first && typeof first.url === 'string') return first.url.trim();
-    if (first && typeof first.dataUrl === 'string') return first.dataUrl.trim();
-    if (first && typeof first.sample_photo_url === 'string') return first.sample_photo_url.trim();
-  }
-  if (typeof source === 'object' && source !== null) {
-    if (typeof source.url === 'string' && source.url.trim().length > 5) return source.url.trim();
-    if (typeof source.dataUrl === 'string' && source.dataUrl.trim().length > 5) return source.dataUrl.trim();
-    if (typeof source.sample_photo_url === 'string' && source.sample_photo_url.trim().length > 5) return source.sample_photo_url.trim();
-    if (typeof source.fit_photo_url === 'string' && source.fit_photo_url.trim().length > 5) return source.fit_photo_url.trim();
   }
   return '';
 };
@@ -463,6 +431,12 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           };
         }
         
+        // Helper to detect ephemeral or dead cloud-run dev server URLs
+        const isEphemeralUrl = (u: string) => {
+          if (!u) return true;
+          return u.includes('ais-dev-') || u.includes('localhost') || u.includes('/uploads/samples_');
+        };
+
         // Ensure keys are accessible via both snake_case and camelCase
         let resolvedDesignerPhoto = '';
         if (subData) {
@@ -474,22 +448,91 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           setSubmissionData(subData);
         }
         
-        if (!resolvedDesignerPhoto && assData) {
-          resolvedDesignerPhoto = extractPhotoUrl(assData.sample_photo_url) ||
-                                  extractPhotoUrl(assData.sample_photo) ||
-                                  extractPhotoUrl(assData.attachments);
+        if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && assData) {
+          const assPhoto = extractPhotoUrl(assData.sample_photo_url) ||
+                           extractPhotoUrl(assData.sample_photo) ||
+                           extractPhotoUrl(assData.attachments);
+          if (assPhoto) resolvedDesignerPhoto = assPhoto;
         }
 
-        // Also check URL param for sample photo if not yet found
-        if (!resolvedDesignerPhoto) {
+        // Check local history cache for freshly edited photo
+        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) {
+          try {
+            const rawCache = localStorage.getItem('history_cache');
+            if (rawCache) {
+              const cacheList = JSON.parse(rawCache);
+              const found = cacheList.find((c: any) => c.id === sId || (subData?.style_number && c.style_number?.trim().toLowerCase() === subData.style_number.trim().toLowerCase()));
+              if (found && found.sample_photo_url) {
+                const cachedPhoto = extractPhotoUrl(found.sample_photo_url);
+                if (cachedPhoto && !isEphemeralUrl(cachedPhoto)) {
+                  resolvedDesignerPhoto = cachedPhoto;
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        // Check Google Sheets for matching Assignment ID or Style Number
+        // CRITICAL: Google Sheets holds the live synced state!
+        // If the model opened an OLD email link (which may contain an old or dead URL in ?samplePhoto=),
+        // Google Sheets (Col BI, BK, BM, BO, BQ) will provide the newly updated Google Drive photo!
+        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto) || !resolvedDesignerPhoto.includes('lh3.googleusercontent.com')) {
+          try {
+            const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
+            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
+            for (const tab of tabs) {
+              try {
+                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
+                const text = await res.text();
+                const json = JSON.parse(text.substring(47).slice(0, -2));
+                const rows = json.table?.rows || [];
+                for (const r of rows) {
+                  const getCellVal = (c: any) => (c && (c.v !== null && c.v !== undefined ? String(c.v) : String(c.f || ''))) || '';
+                  const cells = (r.c || []).map((cell: any) => getCellVal(cell));
+                  const matchAId = cells[49] === aId || cells.includes(aId);
+                  const matchStyle = subData?.style_number && cells[3] && cells[3].trim().toLowerCase() === subData.style_number.trim().toLowerCase();
+                  
+                  if (matchAId || matchStyle) {
+                    let sheetPhoto = '';
+                    // Check all possible sample photo columns: BI (60), BK (62), BM (64), BO (66), BQ (68), AY (50), BH (59)
+                    const sampleCols = [60, 62, 64, 66, 68, 50, 59];
+                    for (const cIdx of sampleCols) {
+                      if (r.c && r.c[cIdx]) {
+                        const cellObj = r.c[cIdx];
+                        const extracted = extractPhotoUrl(cellObj.v) || extractPhotoUrl(cellObj.f);
+                        if (extracted) {
+                          sheetPhoto = extracted;
+                          // If it's a permanent Google Drive image, prioritize it immediately
+                          if (extracted.includes('lh3.googleusercontent.com')) break;
+                        }
+                      }
+                    }
+
+                    if (sheetPhoto) {
+                      resolvedDesignerPhoto = sheetPhoto;
+                      break;
+                    }
+                  }
+                }
+                if (resolvedDesignerPhoto && resolvedDesignerPhoto.includes('lh3.googleusercontent.com')) break;
+              } catch (_) {}
+            }
+          } catch (_) {}
+        }
+
+        // Only fallback to URL query param if no valid permanent photo was found
+        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) {
           const urlPhoto = new URLSearchParams(window.location.search).get('samplePhoto');
           if (urlPhoto) {
-            resolvedDesignerPhoto = extractPhotoUrl(decodeURIComponent(urlPhoto));
+            const extractedUrl = extractPhotoUrl(decodeURIComponent(urlPhoto));
+            if (extractedUrl) {
+              resolvedDesignerPhoto = extractedUrl;
+            }
           }
         }
 
-        // Check other submissions with matching style_number in Supabase
-        if (!resolvedDesignerPhoto && subData?.style_number) {
+        // Check other submissions with matching style_number in Supabase as final fallback
+        if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && subData?.style_number) {
           try {
             const { data: styleMatches } = await supabase
               .from('submissions')
@@ -498,39 +541,10 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
               .not('sample_photo_url', 'is', null)
               .limit(1);
             if (styleMatches && styleMatches.length > 0) {
-              resolvedDesignerPhoto = extractPhotoUrl(styleMatches[0].sample_photo_url) || extractPhotoUrl(styleMatches[0].attachments);
-            }
-          } catch (_) {}
-        }
-
-        // Check Google Sheets for matching Assignment ID or Style Number
-        if (!resolvedDesignerPhoto) {
-          try {
-            const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
-            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
-            for (const tab of tabs) {
-              if (resolvedDesignerPhoto) break;
-              try {
-                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
-                const text = await res.text();
-                const json = JSON.parse(text.substring(47).slice(0, -2));
-                const rows = json.table?.rows || [];
-                for (const r of rows) {
-                  const cells = (r.c || []).map((cell: any) => cell ? String(cell.v) : '');
-                  const matchAId = cells[49] === aId || cells.includes(aId);
-                  const matchStyle = subData?.style_number && cells[3] && cells[3].trim().toLowerCase() === subData.style_number.trim().toLowerCase();
-                  if (matchAId || matchStyle) {
-                    let sheetPhoto = '';
-                    if (cells[60]) sheetPhoto = extractPhotoUrl(cells[60]);
-                    if (!sheetPhoto && cells[50]) sheetPhoto = extractPhotoUrl(cells[50]);
-                    if (!sheetPhoto && cells[59]) sheetPhoto = extractPhotoUrl(cells[59]);
-                    if (sheetPhoto) {
-                      resolvedDesignerPhoto = sheetPhoto;
-                      break;
-                    }
-                  }
-                }
-              } catch (_) {}
+              const matchPhoto = extractPhotoUrl(styleMatches[0].sample_photo_url) || extractPhotoUrl(styleMatches[0].attachments);
+              if (matchPhoto && !isEphemeralUrl(matchPhoto)) {
+                resolvedDesignerPhoto = matchPhoto;
+              }
             }
           } catch (_) {}
         }
@@ -696,14 +710,16 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
             console.warn("Storage upload note, using optimized dataUrl:", e);
           }
         }
+        const isPerm = photoUrl && (photoUrl.includes('googleusercontent.com') || photoUrl.includes('drive.google.com') || photoUrl.includes('supabase'));
         uploadedFitPhotos.push({
-          url: photoUrl,
-          dataUrl: photoUrl,
+          url: isPerm ? photoUrl : (photo.dataUrl || photoUrl),
+          dataUrl: photo.dataUrl || photoUrl,
           sizeKb: photo.sizeKb
         });
       }
 
       const primaryFitPhotoUrl = uploadedFitPhotos[0]?.url || "";
+      const primaryFitPhotoBase64 = fitPhotos[0]?.dataUrl || (primaryFitPhotoUrl.startsWith('data:image') ? primaryFitPhotoUrl : "");
 
       // Firebase Save
       safeFirestoreWrite(async () => {
@@ -801,6 +817,7 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
       const adminEditR5Link = `${appBaseUrl}/?mode=edit&submissionId=${submissionId}&assignmentId=${aId}&round=5`;
 
       const series = submissionData.series || getSeriesFromStyleNumber(submissionData.style_number || submissionData.styleNo || "");
+      const safeDesignerPhoto = (designerPhoto && !designerPhoto.includes('ais-dev-') && !designerPhoto.includes('/uploads/')) ? designerPhoto : "";
 
       const sheetPayload = {
         assignmentId: assignmentId,
@@ -893,21 +910,23 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
         "Round 3 Edit Link": adminEditR3Link,
         "Round 4 Edit Link": adminEditR4Link,
         "Round 5 Edit Link": adminEditR5Link,
-        samplePhoto: designerPhoto || submissionData.sample_photo_url || "",
-        samplePhotoUrl: designerPhoto || submissionData.sample_photo_url || "",
-        sample_photo_url: designerPhoto || submissionData.sample_photo_url || "",
-        samplePhotoBase64: (designerPhoto && designerPhoto.startsWith('data:image')) ? designerPhoto : "",
+        samplePhoto: safeDesignerPhoto || submissionData.sample_photo_url || "",
+        samplePhotoUrl: safeDesignerPhoto || submissionData.sample_photo_url || "",
+        sample_photo_url: safeDesignerPhoto || submissionData.sample_photo_url || "",
+        samplePhotoBase64: (safeDesignerPhoto && safeDesignerPhoto.startsWith('data:image')) ? safeDesignerPhoto : "",
         fitPhoto: primaryFitPhotoUrl,
         fitPhotoUrl: primaryFitPhotoUrl,
         fit_photo_url: primaryFitPhotoUrl,
         fitPhotos: uploadedFitPhotos.map(p => p.url),
-        fitPhotoBase64: (primaryFitPhotoUrl && primaryFitPhotoUrl.startsWith('data:image')) ? primaryFitPhotoUrl : "",
+        allImages: uploadedFitPhotos.map(p => p.dataUrl || p.url),
+        attachments: uploadedFitPhotos.map(p => p.dataUrl || p.url),
+        fitPhotoBase64: primaryFitPhotoBase64,
         // Designer Sample Photo: ONLY Column BI (Col 61: 1st R. Product Image in user's sheet) for Round 1
-        ...(round === "1" ? { "BI": designerPhoto || submissionData.sample_photo_url || "" } : {}),
-        ...(round === "2" ? { "BK": designerPhoto || submissionData.sample_photo_url || "" } : {}),
-        ...(round === "3" ? { "BM": designerPhoto || submissionData.sample_photo_url || "" } : {}),
-        ...(round === "4" ? { "BO": designerPhoto || submissionData.sample_photo_url || "" } : {}),
-        ...(round === "5" ? { "BQ": designerPhoto || submissionData.sample_photo_url || "" } : {}),
+        ...(round === "1" ? { "BI": safeDesignerPhoto || submissionData.sample_photo_url || "" } : {}),
+        ...(round === "2" ? { "BK": safeDesignerPhoto || submissionData.sample_photo_url || "" } : {}),
+        ...(round === "3" ? { "BM": safeDesignerPhoto || submissionData.sample_photo_url || "" } : {}),
+        ...(round === "4" ? { "BO": safeDesignerPhoto || submissionData.sample_photo_url || "" } : {}),
+        ...(round === "5" ? { "BQ": safeDesignerPhoto || submissionData.sample_photo_url || "" } : {}),
         // Model Fit Photos per Round: ONLY for this specific active round (NEVER overwrite reminder columns AZ-BD)
         ...(round === "1" ? { "BJ": primaryFitPhotoUrl } : {}),
         ...(round === "2" ? { "BL": primaryFitPhotoUrl } : {}),
@@ -1111,14 +1130,29 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
     <div className="max-w-2xl mx-auto p-4 md:p-8 space-y-6">
       {/* Header Image and Box */}
       <Card className="border-0 shadow-sm bg-white overflow-hidden">
-        <div className="block outline-none overflow-hidden">
-          <img 
-            src={headerBannerImg} 
-            alt="Lingerie Survey Form Header" 
-            className="w-full h-36 sm:h-44 md:h-48 object-cover object-center block bg-[#faf7f2] hover:opacity-95 transition-all duration-300"
-            loading="eager"
-            referrerPolicy="no-referrer"
-          />
+        <div className="relative overflow-hidden border-b border-[#e29399]/60 bg-[#efa4a9] flex flex-col sm:flex-row items-stretch justify-between min-h-[160px] sm:min-h-[196px]">
+          <div className="flex-1 flex items-end justify-center sm:justify-start pl-2 sm:pl-3 pt-2 overflow-hidden">
+            <img 
+              src={headerBannerImg} 
+              alt="Active Wear, Lounge Wear, and Sleep Wear Models" 
+              className="h-36 sm:h-44 md:h-48 w-auto max-w-full object-contain object-bottom block [mask-image:linear-gradient(to_right,black_94%,transparent_100%)]"
+              loading="eager"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div className="shrink-0 flex flex-row sm:flex-col items-center sm:items-end justify-between px-4 sm:px-6 py-3.5 sm:py-5 gap-3 sm:min-w-[200px]">
+            <img
+              src="/assets/aistudio/Soie_Logo_b0c116bc.png"
+              alt="SOIE Logo"
+              className="h-8 sm:h-10 md:h-11 w-auto object-contain select-none"
+              loading="eager"
+            />
+            <div className="text-right sm:mt-auto sm:pb-1">
+              <span className="text-base sm:text-lg md:text-xl font-bold tracking-tight text-[#3b3437] leading-tight whitespace-nowrap block">
+                Fit Comments Form
+              </span>
+            </div>
+          </div>
         </div>
         <CardHeader className="bg-slate-50/50 border-b">
           <div className="flex justify-between items-center">
@@ -1196,6 +1230,13 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
                   src={designerPhoto} 
                   alt={`Sample Garment ${submissionData.style_number}`} 
                   className="max-h-72 w-auto object-contain rounded-lg transition-transform duration-300 group-hover:scale-[1.02]"
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (img.src.startsWith('http://')) {
+                      img.src = img.src.replace(/^http:\/\//i, 'https://');
+                    }
+                  }}
                 />
                 <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity rounded-xl">
                   <span className="bg-white text-slate-800 text-xs font-bold px-3.5 py-2 rounded-full shadow-lg flex items-center gap-1.5 border border-slate-100">

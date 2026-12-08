@@ -77,73 +77,134 @@ export async function compressImage(
 }
 
 /**
- * Uploads an image blob or base64 dataUrl to the server's public upload storage.
- * Prioritizes the Express backend /api/upload-photo route for 100% guaranteed delivery,
- * with graceful fallback to Supabase Storage.
+ * Robust photo extractor that parses Google Sheet formulas, Google Drive links,
+ * base64 data URLs, and standard image URLs.
+ * Ensures Google Drive files are returned as direct CDN images: https://lh3.googleusercontent.com/d/<fileId>
+ */
+export function extractPhotoUrl(source: any): string {
+  if (!source) return '';
+
+  let rawStr = '';
+  if (typeof source === 'string') {
+    rawStr = source.trim();
+  } else if (Array.isArray(source) && source.length > 0) {
+    const first = source[0];
+    if (typeof first === 'string') rawStr = first.trim();
+    else if (first && typeof first.url === 'string') rawStr = first.url.trim();
+    else if (first && typeof first.dataUrl === 'string') rawStr = first.dataUrl.trim();
+    else if (first && typeof first.sample_photo_url === 'string') rawStr = first.sample_photo_url.trim();
+  } else if (typeof source === 'object' && source !== null) {
+    if (typeof source.url === 'string') rawStr = source.url.trim();
+    else if (typeof source.dataUrl === 'string') rawStr = source.dataUrl.trim();
+    else if (typeof source.sample_photo_url === 'string') rawStr = source.sample_photo_url.trim();
+    else if (typeof source.fit_photo_url === 'string') rawStr = source.fit_photo_url.trim();
+  }
+
+  if (!rawStr || rawStr.length < 5) return '';
+
+  // 1. If it's a data URL, return as-is
+  if (rawStr.startsWith('data:image/')) return rawStr;
+
+  // 2. If it's inside an IMAGE formula, e.g. IMAGE("https://...", 1), extract that direct image link
+  const imageFormulaMatch = rawStr.match(/IMAGE\s*\(\s*["']([^"']+)["']/i);
+  if (imageFormulaMatch && imageFormulaMatch[1]) {
+    rawStr = imageFormulaMatch[1].trim();
+  }
+
+  // 3. If it contains a Google Drive file ID or zoom link, format as direct image thumbnail
+  const driveMatch = rawStr.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+                     rawStr.match(/[?&]id=([a-zA-Z0-9_-]+)/) ||
+                     rawStr.match(/\/d\/([a-zA-Z0-9_-]+)/) ||
+                     rawStr.match(/zoom=([a-zA-Z0-9_-]+)/);
+  if (driveMatch && driveMatch[1]) {
+    return `https://lh3.googleusercontent.com/d/${driveMatch[1]}`;
+  }
+
+  // 4. If it's already an lh3.googleusercontent.com link
+  if (rawStr.includes('lh3.googleusercontent.com')) {
+    const m = rawStr.match(/https?:\/\/[^\s"\)]+/);
+    return m ? m[0] : rawStr;
+  }
+
+  // 5. Regular URL match
+  const urlMatch = rawStr.match(/https?:\/\/[^\s"\)]+/);
+  let finalUrl = urlMatch ? urlMatch[0] : rawStr;
+
+  // 6. Fix mixed content: upgrade http:// to https:// when running in secure context
+  if (typeof window !== 'undefined' && window.location.protocol === 'https:' && finalUrl.startsWith('http://')) {
+    finalUrl = finalUrl.replace(/^http:\/\//i, 'https://');
+  }
+
+  return finalUrl;
+}
+
+/**
+ * Uploads an image blob or base64 dataUrl to storage.
+ * Prioritizes Google Drive via Google Apps Script (yielding native https://lh3.googleusercontent.com/d/<id>),
+ * with fallback to server backend /api/upload-photo and Supabase Storage.
  */
 export async function uploadImageToStorage(
   blobOrBase64: Blob | string,
   filePathOrName: string
 ): Promise<string | null> {
-  // 1. First priority: Server-side Express /api/upload-photo
-  try {
-    let base64String = '';
-    if (typeof blobOrBase64 === 'string') {
-      base64String = blobOrBase64;
-    } else {
-      base64String = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result as string);
-        reader.onerror = reject;
-        reader.readAsDataURL(blobOrBase64);
-      });
-    }
-
-    const cleanName = filePathOrName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const apiRes = await fetch('/api/upload-photo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        base64: base64String,
-        fileName: cleanName
-      })
+  let base64String = '';
+  if (typeof blobOrBase64 === 'string') {
+    base64String = blobOrBase64;
+  } else {
+    base64String = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(blobOrBase64);
     });
-
-    if (apiRes.ok) {
-      const data = await apiRes.json();
-      if (data.url) {
-        console.log("[Storage] Uploaded via /api/upload-photo:", data.url);
-        return data.url;
-      }
-    }
-  } catch (apiErr: any) {
-    console.warn("[Storage] /api/upload-photo attempt error:", apiErr?.message || apiErr);
   }
 
-  // 2. Second priority: Google Apps Script Webhook (Direct Google Drive Upload)
-  try {
-    let base64String = '';
-    if (typeof blobOrBase64 === 'string') {
-      base64String = blobOrBase64;
-    } else {
-      base64String = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result as string);
-        reader.onerror = reject;
-        reader.readAsDataURL(blobOrBase64);
-      });
-    }
+  const cleanPrefix = filePathOrName.replace(/[^a-zA-Z0-9._-]/g, '_');
 
+  // 1. Priority 1: Google Drive via Google Apps Script proxy /api/google-sheets
+  try {
     const webhookUrl = localStorage.getItem("custom_sheets_webhook_url") || 
                        import.meta.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL || "";
-                       
+
+    if (webhookUrl && webhookUrl.startsWith("http")) {
+      const proxyRes = await fetch("/api/google-sheets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "UPLOAD_IMAGE",
+          prefix: cleanPrefix,
+          base64: base64String,
+          webhookUrl: webhookUrl
+        })
+      });
+
+      if (proxyRes.ok) {
+        const text = await proxyRes.text();
+        try {
+          const gJson = JSON.parse(text);
+          const direct = gJson.directUrl || gJson.url;
+          if (gJson.success && direct) {
+            console.log("[Storage] Successfully uploaded to Google Drive via proxy:", direct);
+            return direct;
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (driveProxyErr: any) {
+    console.warn("[Storage] Google Drive proxy upload note:", driveProxyErr?.message || driveProxyErr);
+  }
+
+  // 2. Direct Webhook attempt if proxy failed
+  try {
+    const webhookUrl = localStorage.getItem("custom_sheets_webhook_url") || 
+                       import.meta.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL || "";
     if (webhookUrl && webhookUrl.startsWith("http")) {
       const gRes = await fetch(webhookUrl, {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify({
           type: "UPLOAD_IMAGE",
-          prefix: filePathOrName.replace(/[^a-zA-Z0-9._-]/g, '_'),
+          prefix: cleanPrefix,
           base64: base64String
         })
       });
@@ -152,18 +213,19 @@ export async function uploadImageToStorage(
         const gText = await gRes.text();
         try {
           const gJson = JSON.parse(gText);
-          if (gJson && gJson.success && gJson.directUrl) {
-            console.log("[Storage] Uploaded to Google Drive via Apps Script:", gJson.directUrl);
-            return gJson.directUrl;
+          const direct = gJson.directUrl || gJson.url;
+          if (gJson.success && direct) {
+            console.log("[Storage] Successfully uploaded to Google Drive direct:", direct);
+            return direct;
           }
         } catch (_) {}
       }
     }
-  } catch (driveErr: any) {
-    console.warn("[Storage] Google Drive Apps Script upload note:", driveErr?.message || driveErr);
+  } catch (directDriveErr: any) {
+    console.warn("[Storage] Google Drive direct upload note:", directDriveErr?.message || directDriveErr);
   }
 
-  // 3. Third priority: Supabase Storage
+  // 3. Priority 3: Supabase Storage (permanent public URL)
   try {
     const bucketName = 'fit-attachments';
     let blob: Blob;
@@ -176,7 +238,7 @@ export async function uploadImageToStorage(
 
     const { data, error } = await supabase.storage
       .from(bucketName)
-      .upload(filePathOrName, blob, {
+      .upload(cleanPrefix + '.jpg', blob, {
         contentType: 'image/jpeg',
         upsert: true
       });
@@ -193,6 +255,12 @@ export async function uploadImageToStorage(
     }
   } catch (err: any) {
     console.warn("[Storage] Supabase exception:", err?.message || err);
+  }
+
+  // 4. Fallback: Return optimized base64 dataUrl so Google Apps Script can upload to Drive directly
+  if (base64String && base64String.startsWith('data:image')) {
+    console.log("[Storage] Returning optimized base64 for direct Google Apps Script Drive processing");
+    return base64String;
   }
 
   return null;

@@ -16,7 +16,7 @@ import { GoogleSheetsStatusButton } from './components/GoogleSheetsModal';
 import { Toaster } from './components/ui/sonner';
 import { supabase } from './lib/supabase';
 import { fetchAllModels, getLocalModels, setLocalModels } from './lib/models-service';
-import headerBannerImg from './assets/images/lingerie_survey_header_1785743995198.jpg';
+import headerBannerImg from './assets/images/soie_blush_header_models_1796724413168.jpg';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('form');
@@ -87,60 +87,71 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f0ebf8] font-sans selection:bg-[#d1c4e9]">
+    <div className="min-h-screen bg-[#f5f6f8] font-sans text-slate-900 selection:bg-indigo-100">
       <Toaster />
-      <div className="w-full h-2.5 bg-primary rounded-t-lg hidden md:block"></div>
       
-      <main className="max-w-2xl mx-auto mt-6 px-4 pb-20">
-        <div className="mb-6 rounded-xl overflow-hidden bg-white shadow-sm border border-slate-200">
-          <div className="block outline-none overflow-hidden">
-            <img 
-              src={headerBannerImg} 
-              alt="Lingerie Survey Form Header" 
-              className="w-full h-36 sm:h-44 md:h-48 object-cover object-center block bg-[#faf7f2] hover:opacity-95 transition-all duration-300"
-              loading="eager"
-              referrerPolicy="no-referrer"
-            />
-          </div>
-          <div className="p-6 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h1 className="text-2xl font-normal text-slate-900 tracking-tight">Sample Fit Request</h1>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Assign samples to models for fitting comments. Feedback is synced automatically.
-              </p>
+      <main className={`mx-auto pt-4 sm:pt-6 px-3 sm:px-5 md:px-6 pb-20 transition-all duration-300 ${activeTab === 'history' ? 'w-full max-w-[1640px]' : activeTab === 'models' ? 'w-full max-w-5xl' : 'w-full max-w-3xl'}`}>
+        <div className="rounded-2xl overflow-hidden bg-white shadow-xs border border-slate-200/90">
+          {/* SOIE Brand Header Banner (#efa4a9 background, models left, SOIE logo top-right, Fit Comments Form right) */}
+          <div className="relative overflow-hidden border-b border-[#e29399]/60 bg-[#efa4a9] flex flex-col sm:flex-row items-stretch justify-between min-h-[168px] sm:min-h-[200px] md:min-h-[224px]">
+            {/* Left / Center-Left: Active Wear, Lounge Wear & Sleep Wear Models */}
+            <div className="flex-1 flex items-end justify-center sm:justify-start pl-2 sm:pl-4 pt-2 sm:pt-3 overflow-hidden">
+              <img 
+                src={headerBannerImg} 
+                alt="Active Wear, Lounge Wear, and Sleep Wear Models" 
+                className={`w-auto max-w-full object-contain object-bottom block transition-all duration-300 [mask-image:linear-gradient(to_right,black_94%,transparent_100%)] ${activeTab === 'history' ? 'h-40 sm:h-48 md:h-56' : 'h-36 sm:h-44 md:h-52'}`}
+                loading="eager"
+                referrerPolicy="no-referrer"
+              />
             </div>
-            <div className="shrink-0">
-              <GoogleSheetsStatusButton />
+
+            {/* Right Side: Medium SOIE Logo at Top-Right Corner & "Fit Comments Form" */}
+            <div className="shrink-0 flex flex-row sm:flex-col items-center sm:items-end justify-between px-4 sm:px-6 md:px-8 py-3.5 sm:py-5 gap-3 sm:gap-4 sm:min-w-[230px] md:min-w-[270px]">
+              <img
+                src="/assets/aistudio/Soie_Logo_b0c116bc.png"
+                alt="SOIE Logo"
+                className="h-9 sm:h-11 md:h-13 w-auto object-contain select-none"
+                loading="eager"
+              />
+              <div className="text-right sm:mt-auto sm:pb-1">
+                <h1 className="text-lg sm:text-xl md:text-2xl font-bold tracking-tight text-[#3b3437] leading-tight whitespace-nowrap">
+                  Fit Comments Form
+                </h1>
+              </div>
             </div>
           </div>
           
           <Tabs value={activeTab} onValueChange={setActiveTab} className="bg-white">
-            <div className="flex justify-center py-4 border-b bg-slate-50/30">
-              <TabsList className="bg-white border shadow-sm p-1 h-auto gap-2">
+            {/* Clean Workspace Navigation Bar */}
+            <div className="px-4 sm:px-6 py-3 border-b border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <TabsList className="bg-slate-100/90 border border-slate-200/80 p-1 h-auto gap-1 rounded-xl w-fit">
                 <TabsTrigger 
                   value="form" 
-                  className="px-10 py-2.5 rounded-md data-[state=active]:bg-primary data-[state=active]:text-white data-[state=active]:shadow-md transition-all font-medium"
+                  className="px-4 sm:px-6 py-2 text-xs sm:text-sm rounded-lg data-[state=active]:bg-white data-[state=active]:text-slate-950 data-[state=active]:shadow-xs text-slate-600 transition-all font-medium whitespace-nowrap"
                 >
-                  Form
+                  New Fit Request
                 </TabsTrigger>
                 <TabsTrigger 
                   value="history" 
-                  className="px-10 py-2.5 rounded-md data-[state=active]:bg-primary data-[state=active]:text-white data-[state=active]:shadow-md transition-all font-medium"
+                  className="px-4 sm:px-6 py-2 text-xs sm:text-sm rounded-lg data-[state=active]:bg-white data-[state=active]:text-slate-950 data-[state=active]:shadow-xs text-slate-600 transition-all font-medium whitespace-nowrap"
                 >
-                  History
+                  Submission History
                 </TabsTrigger>
                 <TabsTrigger 
                   value="models" 
-                  className="px-10 py-2.5 rounded-md data-[state=active]:bg-primary data-[state=active]:text-white data-[state=active]:shadow-md transition-all font-medium"
+                  className="px-4 sm:px-6 py-2 text-xs sm:text-sm rounded-lg data-[state=active]:bg-white data-[state=active]:text-slate-950 data-[state=active]:shadow-xs text-slate-600 transition-all font-medium whitespace-nowrap"
                 >
-                  Models
+                  Models ({modelPool.length})
                 </TabsTrigger>
               </TabsList>
+
+              <div className="shrink-0">
+                <GoogleSheetsStatusButton />
+              </div>
             </div>
 
-            <div className="p-6 bg-[#f0ebf8]">
+            <div className={`${activeTab === 'history' ? 'p-4 sm:p-6 bg-slate-50/70' : 'p-4 sm:p-6 bg-slate-50/60'}`}>
               <TabsContent value="form" className="outline-none mt-0">
-                {/* Use a key based on URL params and version to force re-mounting when we click from history */}
                 <FormTab 
                   key={`${window.location.search}-${urlVersion}`}
                   modelPool={modelPool} 
@@ -165,8 +176,8 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="fixed bottom-0 left-0 right-0 bg-white border-t py-2 px-4 text-center text-[10px] text-slate-400 font-medium md:hidden shadow-lg">
-        Fit Comment System
+      <footer className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 py-2 px-4 text-center text-[11px] text-slate-500 font-medium md:hidden">
+        Sample Fit Management Studio
       </footer>
     </div>
   );

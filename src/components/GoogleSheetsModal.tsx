@@ -408,14 +408,13 @@ export function GoogleSheetsModal({
             </div>
 
             <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 text-[11px] text-amber-900 space-y-1">
-              <p className="font-semibold text-amber-950">⚠️ Important Deployment Steps in Google Apps Script:</p>
+              <p className="font-semibold text-amber-950">Important Deployment Steps in Google Apps Script:</p>
               <ol className="list-decimal pl-4 space-y-0.5 text-slate-700">
-                <li>Paste this code into <strong>Extensions &gt; Apps Script</strong> and click <strong>Save</strong>.</li>
-                <li>Click <strong>Deploy &gt; Manage Deployments</strong>.</li>
-                <li>Click the <strong>Pencil (Edit) icon</strong>.</li>
-                <li>Under <strong>Version</strong>: select <strong>&apos;New version&apos;</strong> (Very Important! Otherwise old code remains active).</li>
-                <li>Under <strong>Who has access</strong>: select <strong>&apos;Anyone&apos;</strong> (otherwise requests get blocked with 401 error).</li>
-                <li>Click <strong>Deploy</strong> and approve permissions.</li>
+                <li>Click <strong>Copy Entire Script (1-Click)</strong> above (pure Code.gs script — no <code>export</code> line).</li>
+                <li>Open your Google Sheet &gt; <strong>Extensions &gt; Apps Script</strong>, replace everything in <code>Code.gs</code>, and click <strong>Save</strong>.</li>
+                <li>Click <strong>Deploy &gt; Manage Deployments</strong> and click the <strong>Pencil (Edit) icon</strong>.</li>
+                <li>Under <strong>Version</strong>: select <strong>&apos;New version&apos;</strong> (otherwise old email/photo code stays active).</li>
+                <li>Under <strong>Who has access</strong>: select <strong>&apos;Anyone&apos;</strong>, then click <strong>Deploy</strong> and approve permissions.</li>
               </ol>
             </div>
 
@@ -440,12 +439,11 @@ export function GoogleSheetsStatusButton() {
       <button
         type="button"
         onClick={() => setModalOpen(true)}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors shadow-xs"
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors shadow-xs whitespace-nowrap shrink-0"
         title="View Google Sheets & Email Sync Status"
       >
         <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-        <span className="hidden sm:inline">Google Sheet &amp; Mail</span>
-        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+        <span>Google Sheet &amp; Mail</span>
       </button>
 
       <GoogleSheetsModal isOpen={modalOpen} onOpenChange={setModalOpen} />

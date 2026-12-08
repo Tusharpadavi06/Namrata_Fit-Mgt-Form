@@ -53,9 +53,10 @@ async function startServer() {
       const buffer = Buffer.from(cleanBase64, "base64");
       fs.writeFileSync(filePath, buffer);
 
-      // Construct absolute publicly accessible URL
+      // Construct absolute publicly accessible URL (guarantee HTTPS in cloud deployment)
       const host = req.get("x-forwarded-host") || req.get("host") || "localhost:3000";
-      const proto = req.get("x-forwarded-proto") || (req.secure ? "https" : "http");
+      const isLocal = host.startsWith("localhost") || host.startsWith("127.0.0.1");
+      const proto = (req.get("x-forwarded-proto") === "https" || !isLocal) ? "https" : "http";
       const photoUrl = `${proto}://${host}/uploads/${outputFilename}`;
 
       console.log(`[API] Photo saved successfully: ${photoUrl} (${Math.round(buffer.length / 1024)} KB)`);
@@ -215,6 +216,21 @@ async function startServer() {
         return res.json({
           success: false,
           error: responseText
+        });
+      }
+
+      // Parse Apps Script JSON if available to forward directUrl, viewUrl, fileId
+      let parsedData: any = null;
+      try {
+        parsedData = JSON.parse(responseText);
+      } catch (_) {}
+
+      if (parsedData && typeof parsedData === "object") {
+        return res.json({
+          success: parsedData.success !== false,
+          status: responseStatus,
+          ...parsedData,
+          result: responseText.slice(0, 200)
         });
       }
 

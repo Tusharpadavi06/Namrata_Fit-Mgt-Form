@@ -386,3 +386,102 @@ export async function syncFullSubmissionToGoogleSheets(
     errors,
   };
 }
+
+export interface ReminderMailParams {
+  submissionId: string;
+  assignmentId: string;
+  modelName: string;
+  modelEmail: string;
+  styleNo: string;
+  sampleType: string;
+  size: string;
+  color: string;
+  description?: string;
+  round: '1' | '2' | '3' | '4' | '5';
+  reminderMessage: string;
+  samplePhotoUrl?: string;
+  senderEmail?: string;
+  senderName?: string;
+}
+
+/**
+ * Builds the canonical model feedback URL for a given submission, assignment, and round.
+ */
+export function buildModelFeedbackLink(
+  submissionId: string,
+  assignmentId: string,
+  round: string,
+  samplePhotoUrl?: string
+): string {
+  let appBaseUrl = typeof window !== "undefined" ? window.location.origin : "";
+  const envAppUrl = import.meta.env.VITE_APP_URL;
+  if (envAppUrl && envAppUrl !== "undefined" && envAppUrl.length > 5) {
+    appBaseUrl = envAppUrl;
+  }
+  if (appBaseUrl.endsWith("/")) {
+    appBaseUrl = appBaseUrl.slice(0, -1);
+  }
+  const isPermLink =
+    samplePhotoUrl &&
+    (samplePhotoUrl.includes("googleusercontent.com") ||
+      samplePhotoUrl.includes("drive.google.com") ||
+      samplePhotoUrl.includes("supabase"));
+  const photoParam = isPermLink ? `&samplePhoto=${encodeURIComponent(samplePhotoUrl)}` : "";
+  return `${appBaseUrl}/?submissionId=${submissionId}&assignmentId=${assignmentId}&round=${round}${photoParam}`;
+}
+
+/**
+ * Sends a reminder email to a specific model for rounds R1–R5 via Google Apps Script
+ * without altering existing Google Sheet rows.
+ */
+export async function sendReminderMailToModel(params: ReminderMailParams): Promise<SaveResult> {
+  const feedbackLink = buildModelFeedbackLink(
+    params.submissionId,
+    params.assignmentId,
+    params.round,
+    params.samplePhotoUrl
+  );
+
+  let senderEmail = params.senderEmail || "";
+  let senderName = params.senderName || "SOIE Fit System";
+  try {
+    const saved = localStorage.getItem("app_guest_user");
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (!senderEmail && parsed?.email) senderEmail = parsed.email;
+      if (parsed?.displayName) senderName = parsed.displayName;
+    }
+  } catch (_) {}
+
+  const isPermPhoto =
+    params.samplePhotoUrl &&
+    params.samplePhotoUrl.startsWith("http") &&
+    !params.samplePhotoUrl.includes("ais-dev-") &&
+    !params.samplePhotoUrl.includes("/uploads/");
+
+  return saveToGoogleSheets({
+    type: "SEND_MAIL",
+    isReminder: true,
+    reminderMessage: params.reminderMessage,
+    submissionId: params.submissionId,
+    assignmentId: params.assignmentId,
+    modelName: params.modelName,
+    modelEmail: params.modelEmail,
+    email: params.modelEmail,
+    recipientEmail: params.modelEmail,
+    styleNo: params.styleNo,
+    style_number: params.styleNo,
+    sampleType: params.sampleType,
+    size: params.size || "N/A",
+    color: params.color || "N/A",
+    description: params.description || "",
+    round: params.round,
+    link: feedbackLink,
+    responseUrl: feedbackLink,
+    samplePhotoUrl: isPermPhoto ? params.samplePhotoUrl : "",
+    samplePhoto: isPermPhoto ? params.samplePhotoUrl : "",
+    senderEmail: senderEmail || undefined,
+    senderName,
+  });
+}
+
