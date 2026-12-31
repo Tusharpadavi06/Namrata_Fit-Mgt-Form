@@ -507,17 +507,35 @@ export async function sendReminderMailToModel(params: ReminderMailParams): Promi
   });
 }
 
+const sheetTabsMemoryCache = new Map<string, string[]>();
+
 /**
  * Discovers the exact tab names present in the configured Google Sheet.
- * Falls back to the standard category tab names when unavailable.
+ * Cached per session for instant History loads. Falls back to standard tab names.
  */
 export async function getSheetTabNames(sheetIdOverride?: string): Promise<string[]> {
   const sheetId = (sheetIdOverride || getActiveSheetId()).trim();
-  const fallbackTabs = ["Active Wear", "Lounge Wear", "Sleep Wear", "General"];
+  const fallbackTabs = ["Active Wear", "Lounge Wear", "Sleep Wear"];
   if (!sheetId) return fallbackTabs;
+
+  const memCached = sheetTabsMemoryCache.get(sheetId);
+  if (memCached && memCached.length > 0) return memCached;
+
+  try {
+    const ssKey = `sheet_tabs_cache_${sheetId}`;
+    const saved = sessionStorage.getItem(ssKey);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        sheetTabsMemoryCache.set(sheetId, parsed);
+        return parsed;
+      }
+    }
+  } catch (_) {}
+
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 3000);
     const res = await fetch(`/api/sheet-tabs?sheetId=${encodeURIComponent(sheetId)}`, {
       signal: controller.signal,
     });
@@ -525,6 +543,10 @@ export async function getSheetTabNames(sheetIdOverride?: string): Promise<string
     if (res.ok) {
       const json = await res.json();
       if (json?.success && Array.isArray(json.tabs) && json.tabs.length > 0) {
+        sheetTabsMemoryCache.set(sheetId, json.tabs);
+        try {
+          sessionStorage.setItem(`sheet_tabs_cache_${sheetId}`, JSON.stringify(json.tabs));
+        } catch (_) {}
         return json.tabs;
       }
     }

@@ -377,7 +377,9 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     }
   };
 
-  // Fetch existing data if in edit mode
+  const loadedEditKeyRef = React.useRef<string | null>(null);
+
+  // Fetch existing data if in edit mode (only once per submissionId + round)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const mode = params.get('mode');
@@ -385,12 +387,16 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     const round = params.get('round') || '1';
 
     if (mode === 'edit' && submissionId) {
+      const key = `${submissionId}::${round}`;
       setEditMode(true);
       setCurrentRound(round);
       setExistingSubmissionId(submissionId);
-      loadExistingSubmission(submissionId, round);
+      if (loadedEditKeyRef.current !== key) {
+        loadedEditKeyRef.current = key;
+        loadExistingSubmission(submissionId, round);
+      }
     }
-  }, [modelPool]);
+  }, []);
 
   const loadExistingSubmission = async (id: string, round: string) => {
     setLoadingData(true);
@@ -403,26 +409,35 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Request timed out')), ms))
         ]);
       
-      // 1. Try Supabase for Submission & Assignments
+      // 1. Try Supabase for Submission & Assignments (skip dead DB wait for sheet-only IDs)
       let finalSub: any = null;
       let finalAss: any = null;
-      try {
-        const [{ data: sub, error: subErr }, { data: ass, error: assErr }] = await Promise.all([
-          supabase.from('submissions').select('*').eq('id', id).maybeSingle(),
-          supabase.from('assignments').select('*').eq('submission_id', id)
-        ]);
+      if (!id.startsWith('sheet-sub-')) {
+        try {
+          const [{ data: sub, error: subErr }, { data: ass, error: assErr }] = await Promise.all([
+            supabase
+              .from('submissions')
+              .select('id,type_of_sample,style_number,description,series,submitted_by,sample_photo_url')
+              .eq('id', id)
+              .maybeSingle(),
+            supabase
+              .from('assignments')
+              .select('id,submission_id,model_id,model_name,model_email,color,size,given_for_fit_date,round1,round2,round3,round4,round5')
+              .eq('submission_id', id)
+          ]);
 
-        if (subErr) console.log("Supabase sub fetch error ignored:", subErr.message);
-        if (assErr) console.log("Supabase ass fetch error ignored:", assErr.message);
+          if (subErr) console.log("Supabase sub fetch error ignored:", subErr.message);
+          if (assErr) console.log("Supabase ass fetch error ignored:", assErr.message);
 
-        finalSub = sub;
-        finalAss = ass;
-      } catch (supaErr: any) {
-        console.warn("Supabase fetch skipped:", supaErr?.message || supaErr);
+          finalSub = sub;
+          finalAss = ass;
+        } catch (supaErr: any) {
+          console.warn("Supabase fetch skipped:", supaErr?.message || supaErr);
+        }
       }
 
-      // 2. Firestore Fallback (guarded against offline / unavailable client errors)
-      if (!finalSub && db) {
+      // 2. Firestore Fallback (skip for sheet-only IDs to avoid offline timeout delays)
+      if (!finalSub && !id.startsWith('sheet-sub-') && db) {
         try {
           console.log("Firestore fallback for submission...");
           const subDoc = await fetchWithTimeout(getDoc(doc(db, 'submissions', id)));
@@ -443,7 +458,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         }
       }
 
-      if ((!finalAss || finalAss.length === 0) && db) {
+      if ((!finalAss || finalAss.length === 0) && !id.startsWith('sheet-sub-') && db) {
         try {
           console.log("Firestore fallback for assignments...");
           const q = query(collection(db, 'assignments'), where('submission_id', '==', id));
@@ -508,39 +523,44 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         setDescription(finalSub.description || '');
         let photo = extractPhotoUrl(finalSub.sample_photo_url) || extractPhotoUrl(finalSub.sample_photo) || extractPhotoUrl(finalSub.attachments);
         
-        // If photo is missing or was saved as an ephemeral dev URL, check Google Sheets for the true Google Drive photo
+        // If photo is missing or was saved as an ephemeral dev URL, check Google Sheets in parallel
         if (!photo || photo.includes('ais-dev-') || photo.includes('/uploads/samples_')) {
           try {
             const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
-            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
-            for (const tab of tabs) {
-              try {
-                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
-                const text = await res.text();
-                const json = JSON.parse(text.substring(47).slice(0, -2));
-                const rows = json.table?.rows || [];
-                for (const r of rows) {
-                  const getCellVal = (c: any) => (c && (c.v !== null && c.v !== undefined ? String(c.v) : String(c.f || ''))) || '';
-                  const cells = (r.c || []).map((cell: any) => getCellVal(cell));
-                  const matchStyle = finalSub?.style_number && cells[3] && cells[3].trim().toLowerCase() === finalSub.style_number.trim().toLowerCase();
-                  if (matchStyle) {
-                    const sampleCols = [60, 62, 64, 66, 68, 50, 59];
-                    for (const cIdx of sampleCols) {
-                      if (r.c && r.c[cIdx]) {
-                        const cellObj = r.c[cIdx];
-                        const extracted = extractPhotoUrl(cellObj.v) || extractPhotoUrl(cellObj.f);
-                        if (extracted && extracted.includes('lh3.googleusercontent.com')) {
-                          photo = extracted;
-                          break;
+            const tabs = ['Active Wear', 'Lounge Wear', 'Sleep Wear'];
+            const foundPhotos = await Promise.all(
+              tabs.map(async (tab) => {
+                try {
+                  const controller = new AbortController();
+                  const timer = setTimeout(() => controller.abort(), 3000);
+                  const res = await fetch(
+                    `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`,
+                    { signal: controller.signal }
+                  );
+                  clearTimeout(timer);
+                  const text = await res.text();
+                  if (!text.includes('google.visualization.Query.setResponse')) return '';
+                  const json = JSON.parse(text.substring(47).slice(0, -2));
+                  const rows = json.table?.rows || [];
+                  for (const r of rows) {
+                    const getCellVal = (c: any) => (c && (c.v !== null && c.v !== undefined ? String(c.v) : String(c.f || ''))) || '';
+                    const styleVal = getCellVal(r.c?.[3]);
+                    if (finalSub?.style_number && styleVal.trim().toLowerCase() === finalSub.style_number.trim().toLowerCase()) {
+                      for (const cIdx of [60, 62, 64, 66, 68]) {
+                        const cellObj = r.c?.[cIdx];
+                        if (cellObj) {
+                          const extracted = extractPhotoUrl(cellObj.v) || extractPhotoUrl(cellObj.f);
+                          if (extracted && extracted.includes('lh3.googleusercontent.com')) return extracted;
                         }
                       }
                     }
                   }
-                  if (photo && photo.includes('lh3.googleusercontent.com')) break;
-                }
-                if (photo && photo.includes('lh3.googleusercontent.com')) break;
-              } catch (_) {}
-            }
+                } catch (_) {}
+                return '';
+              })
+            );
+            const match = foundPhotos.find(Boolean);
+            if (match) photo = match;
           } catch (_) {}
         }
 

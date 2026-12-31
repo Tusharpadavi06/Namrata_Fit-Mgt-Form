@@ -153,8 +153,26 @@ function SyncedScrollContainer({
 }
 
 export function HistoryTab({ onEdit }: HistoryTabProps) {
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [submissions, setSubmissions] = useState<Submission[]>(() => {
+    try {
+      const raw = localStorage.getItem('history_cache');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  });
+  const [loading, setLoading] = useState(() => {
+    try {
+      const raw = localStorage.getItem('history_cache');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return !(Array.isArray(parsed) && parsed.length > 0);
+      }
+    } catch (_) {}
+    return true;
+  });
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedSeries, setSelectedSeries] = useState<SeriesFilter>('ALL');
   const [refreshing, setRefreshing] = useState(false);
@@ -178,6 +196,20 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
   const [sendingReminder, setSendingReminder] = useState(false);
   const [confirmDeleteAId, setConfirmDeleteAId] = useState<string | null>(null);
   const [deletingAId, setDeletingAId] = useState<string | null>(null);
+  const [confirmDeleteStyleId, setConfirmDeleteStyleId] = useState<string | null>(null);
+
+  const saveCleanHistoryCache = (items: Submission[]) => {
+    try {
+      const slim = items.map((s) => ({
+        ...s,
+        sample_photo_url:
+          s.sample_photo_url && s.sample_photo_url.startsWith('data:')
+            ? undefined
+            : s.sample_photo_url,
+      }));
+      localStorage.setItem('history_cache', JSON.stringify(slim));
+    } catch (_) {}
+  };
 
   const getDefaultReminderQuote = (styleNo: string, round: string) =>
     `Just a gentle reminder — we are waiting for your Round ${round} fit comments on Style ${styleNo}. Your quick feedback helps us stay on schedule for the next fitting stage. Thank you!`;
@@ -275,9 +307,7 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
             return { ...s, assignments: remaining };
           })
           .filter((s) => (s.assignments || []).length > 0);
-        try {
-          localStorage.setItem('history_cache', JSON.stringify(updated));
-        } catch (_) {}
+        saveCleanHistoryCache(updated);
         return updated;
       });
 
@@ -583,19 +613,23 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
   };
 
   const fetchSubmissions = async () => {
-    setLoading(true);
+    if (submissions.length === 0) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     setSupabaseFailed(false);
     const sheetPromise = fetchAllSubmissionsFromGoogleSheets().catch(() => ({
       loaded: false,
       submissions: [] as Submission[],
     }));
     try {
-      // Try Supabase first with join for assignments
+      // Lightweight query (~14 KB vs 3.3 MB with raw base64 photos/attachments)
       const { data, error } = await supabase
         .from('submissions')
         .select(`
-          *,
-          assignments(id, model_name, model_email, color, size, round1, round2, round3, round4, round5, attachments, fit_photo_url, round1_attachments, round2_attachments, round3_attachments, round4_attachments, round5_attachments)
+          id, style_number, type_of_sample, description, series, created_at, submitted_by,
+          assignments(id, model_name, model_email, color, size, round1, round2, round3, round4, round5)
         `)
         .order('created_at', { ascending: false });
 
@@ -610,9 +644,7 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
         const merged = reconcileWithGoogleSheet(data as any, sheetResult);
         setSubmissions(merged);
         setSupabaseFailed(false);
-        try {
-          localStorage.setItem('history_cache', JSON.stringify(merged));
-        } catch (_) {}
+        saveCleanHistoryCache(merged);
       }
     } catch (err) {
       setSupabaseFailed(true);
@@ -892,7 +924,7 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
     <table className={`w-full ${isFullSize ? 'min-w-[1800px]' : 'min-w-[1720px]'} border-separate border-spacing-0 text-sm`}>
       <thead className="bg-slate-100 text-slate-800 sticky top-0 z-30">
         <tr>
-          <th className="sticky left-0 z-40 bg-slate-100 text-slate-900 font-semibold text-xs px-4 py-3 text-left border-b border-r-2 border-slate-300 min-w-[175px] max-w-[175px] w-[175px] shadow-[4px_0_10px_-3px_rgba(15,23,42,0.12)] select-none">
+          <th className="sticky left-0 z-40 bg-slate-100 text-slate-900 font-semibold text-xs px-3 py-3 text-left border-b border-r-2 border-slate-300 min-w-[205px] max-w-[205px] w-[205px] shadow-[4px_0_10px_-3px_rgba(15,23,42,0.12)] select-none">
             Model Name
           </th>
           <th className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 py-3 px-3 border-b border-r border-slate-200 text-left min-w-[225px] bg-slate-100">
@@ -944,8 +976,47 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
             const isCopied = copiedAId === copyKey;
             return (
               <tr key={a.id} className="hover:bg-slate-50/90 transition-colors group">
-                <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 font-semibold text-xs text-slate-900 px-4 py-2.5 border-b border-r-2 border-slate-300 min-w-[175px] max-w-[175px] w-[175px] shadow-[4px_0_10px_-3px_rgba(15,23,42,0.12)] truncate">
-                  <span title={a.model_name}>{a.model_name}</span>
+                <td className="sticky left-0 z-20 bg-white group-hover:bg-slate-50 font-semibold text-xs text-slate-900 px-3 py-2 border-b border-r-2 border-slate-300 min-w-[205px] max-w-[205px] w-[205px] shadow-[4px_0_10px_-3px_rgba(15,23,42,0.12)]">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate" title={a.model_name}>{a.model_name}</span>
+                    {confirmDeleteAId === a.id ? (
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={deletingAId === a.id}
+                          className="h-5 text-[10px] px-1.5"
+                          onClick={() => handleDeleteAssignment(sub, a)}
+                        >
+                          Yes
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={deletingAId === a.id}
+                          className="h-5 text-[10px] px-1.5 border-slate-300"
+                          onClick={() => setConfirmDeleteAId(null)}
+                        >
+                          No
+                        </Button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={deletingAId === a.id}
+                        onClick={() => setConfirmDeleteAId(a.id)}
+                        className="inline-flex items-center justify-center h-6 w-6 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors shrink-0"
+                        title={`Delete ${a.model_name} row`}
+                        aria-label={`Delete ${a.model_name} row`}
+                      >
+                        {deletingAId === a.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-rose-600" />
+                        ) : (
+                          <Trash2 className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </td>
                 <td className="text-xs px-3 py-2.5 text-slate-600 font-mono border-b border-r border-slate-200 whitespace-nowrap min-w-[225px]" title={a.model_email}>
                   {a.model_email}
@@ -1417,6 +1488,54 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
                               <Pencil className="w-3 h-3" />
                               <span>Edit</span>
                             </Button>
+
+                            {confirmDeleteStyleId === sub.id && (sub.assignments?.length || 0) === 1 ? (
+                              <div className="inline-flex items-center gap-1 pl-1 border-l border-slate-200">
+                                <span className="text-[11px] font-medium text-rose-700">Delete?</span>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  disabled={deletingAId === sub.assignments![0].id}
+                                  className="h-7 text-[11px] px-2"
+                                  onClick={() => {
+                                    setConfirmDeleteStyleId(null);
+                                    handleDeleteAssignment(sub, sub.assignments![0]);
+                                  }}
+                                >
+                                  Yes
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-[11px] px-2 border-slate-300"
+                                  onClick={() => setConfirmDeleteStyleId(null)}
+                                >
+                                  No
+                                </Button>
+                              </div>
+                            ) : (
+                              <Button
+                                variant="outline"
+                                size="icon"
+                                className="h-8 w-8 border-rose-200 text-rose-600 hover:bg-rose-50 hover:text-rose-700 shrink-0"
+                                title={
+                                  (sub.assignments?.length || 0) > 1
+                                    ? 'Expand to delete a specific model row'
+                                    : `Delete ${sub.style_number} (${sub.assignments?.[0]?.model_name || ''})`
+                                }
+                                onClick={() => {
+                                  const count = sub.assignments?.length || 0;
+                                  if (count === 1) {
+                                    setConfirmDeleteStyleId(sub.id);
+                                  } else {
+                                    setExpandedId(sub.id);
+                                    toast.info('Click the trash icon next to the model name to delete that row.');
+                                  }
+                                }}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
                           </div>
                         </td>
                       </tr>
