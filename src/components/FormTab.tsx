@@ -78,7 +78,25 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
   const [deletedAssignmentIds, setDeletedAssignmentIds] = useState<string[]>([]);
   const [originalAssignmentIds, setOriginalAssignmentIds] = useState<string[]>([]);
   const [originalModelEmails, setOriginalModelEmails] = useState<string[]>([]);
+  const [originalRoundInitiatedIds, setOriginalRoundInitiatedIds] = useState<string[]>([]);
+  const [forceEmailAllInEditMode, setForceEmailAllInEditMode] = useState(false);
   const [showConfirmClear, setShowConfirmClear] = useState(false);
+
+  const hasRoundData = (roundObj: any) => {
+    if (!roundObj || typeof roundObj !== 'object') return false;
+    return Boolean(
+      roundObj.email_sent ||
+      roundObj.color ||
+      roundObj.given_for_fit_date ||
+      roundObj.received_date ||
+      roundObj.fit_date ||
+      roundObj.comments_received_date ||
+      roundObj.before_wash ||
+      roundObj.after_wash ||
+      roundObj.fabric_trims ||
+      roundObj.feedback
+    );
+  };
 
   const isNewAssignmentInEditMode = (a: { id?: string; modelEmail?: string }) => {
     if (!editMode) return true;
@@ -86,6 +104,15 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     const cleanEmail = (a.modelEmail || '').trim().toLowerCase();
     const emailMatch = Boolean(cleanEmail && originalModelEmails.includes(cleanEmail));
     return !idMatch && !emailMatch;
+  };
+
+  const shouldSendEmailForAssignment = (a: { id?: string; modelEmail?: string }) => {
+    if (!editMode) return true;
+    if (forceEmailAllInEditMode) return true;
+    if (isNewAssignmentInEditMode(a)) return true;
+    // Existing model who has NOT yet received/started the current round (e.g. moving AT-35 from R1 -> R2)
+    if (!a.id || !originalRoundInitiatedIds.includes(a.id)) return true;
+    return false;
   };
   const [domainNoticeOpen, setDomainNoticeOpen] = useState(false);
   const [guestEmailInput, setGuestEmailInput] = useState('tushpadavi1@gmail.com');
@@ -539,13 +566,14 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           if (round === '4') currentColor = r4.color || a.color || '';
           if (round === '5') currentColor = r5.color || a.color || '';
 
-          // Use current round date if available
-          let currentDate = a.given_for_fit_date || new Date().toLocaleDateString('en-GB');
+          // Use current round date if available; for a brand-new round (R2-R5) default to today's date
+          const todayGb = new Date().toLocaleDateString('en-GB');
+          let currentDate = round === '1' ? (a.given_for_fit_date || todayGb) : todayGb;
           if (round === '1') currentDate = r1.given_for_fit_date || currentDate;
-          if (round === '2') currentDate = r2.given_for_fit_date || currentDate;
-          if (round === '3') currentDate = r3.given_for_fit_date || currentDate;
-          if (round === '4') currentDate = r4.given_for_fit_date || currentDate;
-          if (round === '5') currentDate = r5.given_for_fit_date || currentDate;
+          if (round === '2') currentDate = r2.given_for_fit_date || todayGb;
+          if (round === '3') currentDate = r3.given_for_fit_date || todayGb;
+          if (round === '4') currentDate = r4.given_for_fit_date || todayGb;
+          if (round === '5') currentDate = r5.given_for_fit_date || todayGb;
 
           // CRITICAL: Ensure model name and email are present. Fallback to modelPool lookup if db record is missing them.
           let mName = a.model_name || '';
@@ -582,6 +610,14 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           setAssignments(mappedAssignments);
           setOriginalAssignmentIds(mappedAssignments.map((a: AssignmentRow) => a.id).filter(Boolean));
           setOriginalModelEmails(mappedAssignments.map((a: AssignmentRow) => (a.modelEmail || '').trim().toLowerCase()).filter(Boolean));
+          const roundKey = `round${round}Data` as 'round1Data' | 'round2Data' | 'round3Data' | 'round4Data' | 'round5Data';
+          setOriginalRoundInitiatedIds(
+            mappedAssignments
+              .filter((a: AssignmentRow) => hasRoundData(a[roundKey]))
+              .map((a: AssignmentRow) => a.id)
+              .filter(Boolean)
+          );
+          setForceEmailAllInEditMode(false);
           setDeletedAssignmentIds([]);
           const firstColor = mappedAssignments[0].color || '';
           const firstSize = mappedAssignments[0].size || '';
@@ -591,6 +627,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       } else {
         setOriginalAssignmentIds([]);
         setOriginalModelEmails([]);
+        setOriginalRoundInitiatedIds([]);
+        setForceEmailAllInEditMode(false);
         setDeletedAssignmentIds([]);
         console.warn("No assignments found for submission ID:", id);
       }
@@ -827,17 +865,23 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         }, { merge: true });
       });
 
+      // Compute who should receive the email BEFORE updating DB/cache
+      const emailTargetIds = new Set(
+        assignmentsWithLinks.filter(a => shouldSendEmailForAssignment(a)).map(a => a.id)
+      );
+
       // 2. Supabase Assignments
       const assPayload = assignmentsWithLinks.map(a => {
         const cleanEmail = a.modelEmail.trim().toLowerCase();
         const resolvedModelId = modelIdMap.get(cleanEmail) || (a.modelId && isValidUuid(a.modelId) ? a.modelId : null);
+        const willEmail = emailTargetIds.has(a.id);
 
         // Dynamic assignment round specific updates during admin submission
-        const r1 = currentRound === '1' ? { ...a.round1Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round1Data;
-        const r2 = currentRound === '2' ? { ...a.round2Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round2Data;
-        const r3 = currentRound === '3' ? { ...a.round3Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round3Data;
-        const r4 = currentRound === '4' ? { ...a.round4Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round4Data;
-        const r5 = currentRound === '5' ? { ...a.round5Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round5Data;
+        const r1 = currentRound === '1' ? { ...a.round1Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round1Data?.email_sent } : a.round1Data;
+        const r2 = currentRound === '2' ? { ...a.round2Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round2Data?.email_sent } : a.round2Data;
+        const r3 = currentRound === '3' ? { ...a.round3Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round3Data?.email_sent } : a.round3Data;
+        const r4 = currentRound === '4' ? { ...a.round4Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round4Data?.email_sent } : a.round4Data;
+        const r5 = currentRound === '5' ? { ...a.round5Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round5Data?.email_sent } : a.round5Data;
 
         return {
           id: a.id,
@@ -889,25 +933,28 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           submitted_by: userEmail,
           created_at: (editMode && previousItem?.created_at) ? previousItem.created_at : new Date().toISOString(),
           sample_photo_url: finalPhotoUrl || null,
-          assignments: assignmentsWithLinks.map(a => ({
-            id: a.id,
-            submission_id: submissionId,
-            model_name: a.modelName,
-            model_email: a.modelEmail,
-            color: a.color,
-            size: a.size,
-            given_for_fit_date: a.givenForFitDate,
-            r1_link: a.r1Link,
-            r2_link: a.r2Link,
-            r3_link: a.r3Link,
-            r4_link: a.r4Link,
-            r5_link: a.r5Link,
-            round1: a.round1Data || (currentRound === '1' ? { color: a.color, given_for_fit_date: a.givenForFitDate } : null),
-            round2: a.round2Data || (currentRound === '2' ? { color: a.color, given_for_fit_date: a.givenForFitDate } : null),
-            round3: a.round3Data || (currentRound === '3' ? { color: a.color, given_for_fit_date: a.givenForFitDate } : null),
-            round4: a.round4Data || (currentRound === '4' ? { color: a.color, given_for_fit_date: a.givenForFitDate } : null),
-            round5: a.round5Data || (currentRound === '5' ? { color: a.color, given_for_fit_date: a.givenForFitDate } : null)
-          }))
+          assignments: assignmentsWithLinks.map(a => {
+            const willEmail = emailTargetIds.has(a.id);
+            return {
+              id: a.id,
+              submission_id: submissionId,
+              model_name: a.modelName,
+              model_email: a.modelEmail,
+              color: a.color,
+              size: a.size,
+              given_for_fit_date: a.givenForFitDate,
+              r1_link: a.r1Link,
+              r2_link: a.r2Link,
+              r3_link: a.r3Link,
+              r4_link: a.r4Link,
+              r5_link: a.r5Link,
+              round1: currentRound === '1' ? { ...a.round1Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round1Data?.email_sent } : (a.round1Data || null),
+              round2: currentRound === '2' ? { ...a.round2Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round2Data?.email_sent } : (a.round2Data || null),
+              round3: currentRound === '3' ? { ...a.round3Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round3Data?.email_sent } : (a.round3Data || null),
+              round4: currentRound === '4' ? { ...a.round4Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round4Data?.email_sent } : (a.round4Data || null),
+              round5: currentRound === '5' ? { ...a.round5Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round5Data?.email_sent } : (a.round5Data || null)
+            };
+          })
         };
         cacheList = [newHistItem, ...cacheList.filter(c => c.id !== submissionId)];
         localStorage.setItem('history_cache', JSON.stringify(cacheList));
@@ -918,11 +965,12 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       // 2b. Firestore Assignments (Critical for ModelResponseView)
       safeFirestoreWrite(async () => {
         for (const a of assignmentsWithLinks) {
-          const r1 = currentRound === '1' ? { ...a.round1Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round1Data;
-          const r2 = currentRound === '2' ? { ...a.round2Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round2Data;
-          const r3 = currentRound === '3' ? { ...a.round3Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round3Data;
-          const r4 = currentRound === '4' ? { ...a.round4Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round4Data;
-          const r5 = currentRound === '5' ? { ...a.round5Data, color: a.color, given_for_fit_date: a.givenForFitDate } : a.round5Data;
+          const willEmail = emailTargetIds.has(a.id);
+          const r1 = currentRound === '1' ? { ...a.round1Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round1Data?.email_sent } : a.round1Data;
+          const r2 = currentRound === '2' ? { ...a.round2Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round2Data?.email_sent } : a.round2Data;
+          const r3 = currentRound === '3' ? { ...a.round3Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round3Data?.email_sent } : a.round3Data;
+          const r4 = currentRound === '4' ? { ...a.round4Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round4Data?.email_sent } : a.round4Data;
+          const r5 = currentRound === '5' ? { ...a.round5Data, color: a.color, given_for_fit_date: a.givenForFitDate, email_sent: willEmail ? true : a.round5Data?.email_sent } : a.round5Data;
 
           await setDoc(doc(db, 'assignments', a.id), {
             id: a.id,
@@ -962,10 +1010,10 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       const isGoogleDrivePhoto = finalPhotoUrl && (finalPhotoUrl.includes('googleusercontent.com') || finalPhotoUrl.includes('drive.google.com') || finalPhotoUrl.includes('supabase'));
       const safePhotoPayload = isGoogleDrivePhoto ? finalPhotoUrl : (photoBase64 || (finalPhotoUrl && !finalPhotoUrl.includes('ais-dev-') && !finalPhotoUrl.includes('/uploads/') ? finalPhotoUrl : ''));
 
-      const newlyAddedAssignments = editMode ? assignmentsWithLinks.filter(a => isNewAssignmentInEditMode(a)) : assignmentsWithLinks;
+      const emailedAssignments = assignmentsWithLinks.filter(a => emailTargetIds.has(a.id));
       const results = await Promise.all(assignmentsWithLinks.map(async (a) => {
         const currentLink = currentRound === '2' ? a.r2Link : (currentRound === '3' ? a.r3Link : (currentRound === '4' ? a.r4Link : (currentRound === '5' ? a.r5Link : a.r1Link)));
-        const shouldSendEmail = !editMode || isNewAssignmentInEditMode(a);
+        const shouldSendEmail = emailTargetIds.has(a.id);
         
         const payload = {
           type: shouldSendEmail ? 'NEW_SUBMISSION' : 'UPDATE_SUBMISSION',
@@ -999,7 +1047,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           link: currentLink,
           responseUrl: currentLink,
           tabName: series || "General",
-          triggerEmail: shouldSendEmail, // Sends Round email to new models in Edit Mode; skips re-emailing already-assigned models
+          triggerEmail: shouldSendEmail, // Sends Round email to ALL models entering this round & any newly added models (or all when checked)
           samplePhoto: safePhotoPayload || "",
           samplePhotoUrl: safePhotoPayload || "",
           sample_photo_url: safePhotoPayload || "",
@@ -1027,13 +1075,16 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         round: currentRound,
         samplePhotoUrl: finalPhotoUrl,
         isUpdate: editMode,
-        emailedNewCount: editMode ? newlyAddedAssignments.length : assignmentsWithLinks.length,
-        emailedNewNames: newlyAddedAssignments.map(a => a.modelName).filter(Boolean)
+        emailedNewCount: emailedAssignments.length,
+        emailedNewNames: emailedAssignments.map(a => a.modelName).filter(Boolean)
       });
 
       if (editMode) {
-        setOriginalAssignmentIds(assignmentsWithLinks.map(a => a.id).filter(Boolean));
+        const savedIds = assignmentsWithLinks.map(a => a.id).filter(Boolean);
+        setOriginalAssignmentIds(savedIds);
         setOriginalModelEmails(assignmentsWithLinks.map(a => (a.modelEmail || '').trim().toLowerCase()).filter(Boolean));
+        setOriginalRoundInitiatedIds(savedIds);
+        setForceEmailAllInEditMode(false);
         setDeletedAssignmentIds([]);
       } else {
         setTypeOfSample('');
@@ -1048,6 +1099,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         setAssignments([]);
         setOriginalAssignmentIds([]);
         setOriginalModelEmails([]);
+        setOriginalRoundInitiatedIds([]);
+        setForceEmailAllInEditMode(false);
       }
 
       if (!allSuccess) {
@@ -1060,18 +1113,18 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           : "Saved in Supabase! (Google Sheet sync failed - check header button)";
       }
       
-      if (editMode && newlyAddedAssignments.length > 0) {
-        return `Submission Updated! Round ${currentRound} email sent to ${newlyAddedAssignments.length} new model(s): ${newlyAddedAssignments.map(a => a.modelName).join(', ')}.`;
+      if (editMode && emailedAssignments.length > 0) {
+        return `Round ${currentRound} email sent to ${emailedAssignments.length} model(s): ${emailedAssignments.map(a => a.modelName).join(', ')}.`;
       }
       return editMode 
-        ? `Submission Updated! (Supabase & Google Sheet row updated. No re-email sent to existing models.)` 
+        ? `Submission Updated! (Supabase & Google Sheet row updated. No re-email sent.)` 
         : "Form Submitted successfully!";
     })();
 
     toast.promise(submissionPromise, {
       loading: editMode
-        ? (assignments.some(a => a.modelId && isNewAssignmentInEditMode(a))
-            ? `Updating submission & sending Round ${currentRound} email to new model(s)...`
+        ? (assignments.some(a => a.modelId && shouldSendEmailForAssignment(a))
+            ? `Saving Round ${currentRound} & sending email to ${assignments.filter(a => a.modelId && shouldSendEmailForAssignment(a)).length} model(s)...`
             : `Updating submission in Supabase & Google Sheet row...`)
         : 'Submitting and sending emails...',
       success: (msg) => msg,
@@ -1120,8 +1173,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
             <CardDescription className="text-sm text-slate-600 mt-2">
               {isUpdate
                 ? (lastSubmission.emailedNewCount > 0
-                    ? `The fit request has been updated for Round ${round}. Round ${round} email sent to ${lastSubmission.emailedNewCount} new model(s)${lastSubmission.emailedNewNames?.length ? ` (${lastSubmission.emailedNewNames.join(', ')})` : ''}. Existing models were not re-emailed.`
-                    : `The fit request has been updated for Round ${round}. Existing models were not re-emailed and can use their existing feedback link.`)
+                    ? `The fit request has been saved for Round ${round}. Round ${round} email sent to ${lastSubmission.emailedNewCount} model(s)${lastSubmission.emailedNewNames?.length ? ` (${lastSubmission.emailedNewNames.join(', ')})` : ''}.`
+                    : `The fit request has been updated for Round ${round}. No duplicate email was sent to already-emailed models.`)
                 : 'Your fit request has been recorded. The models listed below have been notified.'}
             </CardDescription>
           </CardHeader>
@@ -1271,6 +1324,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                 setAssignments([]);
                 setOriginalAssignmentIds([]);
                 setOriginalModelEmails([]);
+                setOriginalRoundInitiatedIds([]);
+                setForceEmailAllInEditMode(false);
                 setDeletedAssignmentIds([]);
               }} className="text-amber-700 hover:bg-amber-100">Cancel</Button>
             </CardContent>
@@ -1379,13 +1434,26 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                 <span>Editing Existing Submission: Style {styleNo || existingSubmissionId} (Round {currentRound})</span>
               </div>
               <p className="text-xs text-indigo-700 leading-relaxed">
-                You can change <strong>Size</strong>, <strong>Color</strong>, <strong>Instructions</strong>, or <strong>Sample Photo</strong>. Existing models will <strong>NOT</strong> receive a duplicate email; they will see updated details in their existing link. <strong>Any newly added model WILL automatically receive the Round {currentRound} email</strong> with their feedback link.
+                When you initiate a new round (or add a new model), <strong>all models listed for Round {currentRound} will automatically receive the Round {currentRound} email</strong> with their feedback link.
               </p>
-              {assignments.some(a => a.modelId && isNewAssignmentInEditMode(a)) && (
-                <p className="text-xs font-semibold text-emerald-800 bg-emerald-100/90 border border-emerald-300 rounded-md px-2.5 py-1 w-fit">
-                  {assignments.filter(a => a.modelId && isNewAssignmentInEditMode(a)).length} new model(s) selected — Round {currentRound} mail will be sent when you save.
-                </p>
-              )}
+              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                {assignments.some(a => a.modelId && shouldSendEmailForAssignment(a)) && (
+                  <p className="text-xs font-semibold text-emerald-800 bg-emerald-100/90 border border-emerald-300 rounded-md px-2.5 py-1 w-fit">
+                    {assignments.filter(a => a.modelId && shouldSendEmailForAssignment(a)).length} model(s) will receive the Round {currentRound} mail when you save.
+                  </p>
+                )}
+                {assignments.some(a => a.modelId && originalRoundInitiatedIds.includes(a.id)) && (
+                  <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-900 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={forceEmailAllInEditMode}
+                      onChange={e => setForceEmailAllInEditMode(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-indigo-400 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    Also re-send Round {currentRound} email to already-emailed models
+                  </label>
+                )}
+              </div>
             </div>
             <Button 
               type="button" 
@@ -1751,9 +1819,9 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
                           <div className="flex flex-col">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-bold text-slate-900">{row.modelName || 'Unknown Model'}</span>
-                              {editMode && isNewAssignmentInEditMode(row) && (
+                              {editMode && shouldSendEmailForAssignment(row) && (
                                 <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 text-[10px] px-1.5 py-0 h-4 font-semibold">
-                                  New • R{currentRound} Mail
+                                  {isNewAssignmentInEditMode(row) ? `New • R${currentRound} Mail` : `R${currentRound} Mail`}
                                 </Badge>
                               )}
                             </div>
@@ -1888,8 +1956,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
               </>
             ) : (
               editMode
-                ? (assignments.filter(a => a.modelId && isNewAssignmentInEditMode(a)).length > 0
-                    ? `Save & Send Round ${currentRound} Mail (${assignments.filter(a => a.modelId && isNewAssignmentInEditMode(a)).length} New)`
+                ? (assignments.filter(a => a.modelId && shouldSendEmailForAssignment(a)).length > 0
+                    ? `Save & Send Round ${currentRound} Mail (${assignments.filter(a => a.modelId && shouldSendEmailForAssignment(a)).length} Model${assignments.filter(a => a.modelId && shouldSendEmailForAssignment(a)).length > 1 ? 's' : ''})`
                     : 'Save & Update Submission (No Re-email)')
                 : 'Submit Fit Request'
             )}
