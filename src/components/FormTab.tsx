@@ -835,7 +835,9 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         console.warn("Models sync to Supabase skipped:", mEx);
       }
 
-      // 1. Supabase Submission
+      // 1. Supabase Submission (avoid oversized raw base64 blocking DB upsert)
+      const isBase64Photo = Boolean(finalPhotoUrl && finalPhotoUrl.startsWith('data:image'));
+      const supaPhotoUrl = isBase64Photo ? null : (finalPhotoUrl || null);
       const { error: subErr } = await supabase.from('submissions').upsert({
         id: submissionId,
         style_number: styleNo.trim(),
@@ -843,11 +845,22 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         description: description,
         series: series || 'General',
         submitted_by: userEmail,
-        sample_photo_url: finalPhotoUrl || null,
-        attachments: finalPhotoUrl ? [finalPhotoUrl] : null
+        sample_photo_url: supaPhotoUrl,
+        attachments: supaPhotoUrl ? [supaPhotoUrl] : null
       });
       if (subErr) {
-        console.error("Supabase submission error:", subErr);
+        console.warn("Supabase submission upsert warning, retrying core fields:", subErr.message);
+        const { error: retryErr } = await supabase.from('submissions').upsert({
+          id: submissionId,
+          style_number: styleNo.trim(),
+          type_of_sample: typeOfSample,
+          description: description,
+          series: series || 'General',
+          submitted_by: userEmail
+        });
+        if (retryErr) {
+          console.warn("Supabase submission retry failed:", retryErr.message);
+        }
       }
 
       // 1b. Firestore Submission (Backup for ModelResponseView)

@@ -24,6 +24,31 @@ async function startServer() {
     res.json({ status: "ok", timestamp: new Date().toISOString() });
   });
 
+  // API Route: Discover exact tab names from a Google Sheet
+  app.get("/api/sheet-tabs", async (req, res) => {
+    try {
+      const sheetId = String(req.query.sheetId || "").trim();
+      if (!/^[a-zA-Z0-9-_]{10,120}$/.test(sheetId)) {
+        return res.status(400).json({ success: false, tabs: [], error: "Invalid sheetId" });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/htmlview`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!response.ok) {
+        return res.json({ success: false, tabs: [] });
+      }
+      const html = await response.text();
+      const names = [...html.matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1].trim()).filter(Boolean);
+      const uniqueTabs = Array.from(new Set(names));
+      return res.json({ success: uniqueTabs.length > 0, tabs: uniqueTabs });
+    } catch (err: any) {
+      return res.json({ success: false, tabs: [], error: err?.message || "Failed to discover tabs" });
+    }
+  });
+
   // API Route: Upload and Store Photos (Sample reference & Fit attachments)
   app.post("/api/upload-photo", (req, res) => {
     try {

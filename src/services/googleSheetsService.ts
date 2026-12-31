@@ -80,6 +80,8 @@ export interface SaveResult {
   error?: string;
   isUnauthorized?: boolean;
   result?: string;
+  deleted?: boolean;
+  deletedCount?: number;
 }
 
 /**
@@ -117,7 +119,13 @@ export async function saveToGoogleSheets(data: any): Promise<SaveResult> {
 
     if (apiRes.ok && resJson && resJson.success) {
       console.log("[SheetsService] Proxy sync successful:", resJson.result);
-      return { success: true, status: 200, result: resJson.result };
+      return {
+        success: true,
+        status: 200,
+        result: resJson.result,
+        deleted: resJson.deleted === true,
+        deletedCount: typeof resJson.deletedCount === "number" ? resJson.deletedCount : undefined,
+      };
     }
 
     if (apiRes.status === 401 || (resJson && resJson.status === 401)) {
@@ -157,7 +165,14 @@ export async function saveToGoogleSheets(data: any): Promise<SaveResult> {
     }
 
     if (response.ok || responseText.includes("Success")) {
-      return { success: true, status: response.status, result: responseText };
+      let deleted = false;
+      let deletedCount: number | undefined;
+      try {
+        const parsed = JSON.parse(responseText);
+        if (parsed && parsed.deleted === true) deleted = true;
+        if (parsed && typeof parsed.deletedCount === "number") deletedCount = parsed.deletedCount;
+      } catch (_) {}
+      return { success: true, status: response.status, result: responseText, deleted, deletedCount };
     }
 
     if (responseText.startsWith("Error:")) {
@@ -492,3 +507,45 @@ export async function sendReminderMailToModel(params: ReminderMailParams): Promi
   });
 }
 
+/**
+ * Discovers the exact tab names present in the configured Google Sheet.
+ * Falls back to the standard category tab names when unavailable.
+ */
+export async function getSheetTabNames(sheetIdOverride?: string): Promise<string[]> {
+  const sheetId = (sheetIdOverride || getActiveSheetId()).trim();
+  const fallbackTabs = ["Active Wear", "Lounge Wear", "Sleep Wear", "General"];
+  if (!sheetId) return fallbackTabs;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`/api/sheet-tabs?sheetId=${encodeURIComponent(sheetId)}`, {
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const json = await res.json();
+      if (json?.success && Array.isArray(json.tabs) && json.tabs.length > 0) {
+        return json.tabs;
+      }
+    }
+  } catch (_) {}
+  return fallbackTabs;
+}
+
+/**
+ * Deletes a model assignment row from Google Sheets via Apps Script webhook.
+ */
+export async function deleteRecordFromGoogleSheets(params: {
+  assignmentId?: string;
+  styleNo: string;
+  modelName: string;
+  series?: string;
+}): Promise<SaveResult> {
+  return saveToGoogleSheets({
+    type: "DELETE_RECORD",
+    assignmentId: params.assignmentId || "",
+    styleNo: params.styleNo,
+    modelName: params.modelName,
+    tabName: params.series || "General",
+  });
+}

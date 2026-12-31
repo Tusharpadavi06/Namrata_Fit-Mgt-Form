@@ -37,7 +37,7 @@
 //  8. 1-Click Cleanup & Migration of misplaced photos (fixAndCleanAllPhotoColumns).
 // =========================================================================================
 
-var SCRIPT_VERSION = "v4.0-clean-mail-reminder";
+var SCRIPT_VERSION = "v4.1-sheet-delete";
 
 /**
  * ⚡ ONE-CLICK AUTHORIZATION & DIAGNOSTIC FUNCTION
@@ -134,6 +134,53 @@ function doPost_original(e) {
           error: (saved && saved.error) || "Failed to save image to Google Drive"
         })).setMimeType(ContentService.MimeType.JSON);
       }
+    }
+
+    // 4c. Handle explicit ROW DELETE from app (deletes matching model row across all tabs)
+    if (data.type === "DELETE_RECORD") {
+      var delId = data.assignmentId || data.id || data.AX || "";
+      var delStyle = data.styleNo || data.style_number || data.D || "";
+      var delModel = data.modelName || data.model_name || data.B || "";
+      var allTabs = ss.getSheets();
+      var deletedCount = 0;
+      var deletedTabs = [];
+
+      var targetId = String(delId || "").trim().toLowerCase();
+      var targetStyle = String(delStyle || "").trim().toLowerCase();
+      var targetModel = String(delModel || "").trim().toLowerCase();
+
+      for (var ds = 0; ds < allTabs.length; ds++) {
+        var dSheet = allTabs[ds];
+        var lastR = dSheet.getLastRow();
+        if (lastR < 2) continue;
+        var maxCols = Math.max(dSheet.getMaxColumns(), 50);
+        var colVals = dSheet.getRange(2, 1, lastR - 1, Math.min(maxCols, 50)).getValues();
+
+        for (var dr = colVals.length - 1; dr >= 0; dr--) {
+          var rowArr = colVals[dr];
+          var rowId = String(rowArr[49] || "").trim().toLowerCase();
+          var rowModel = String(rowArr[1] || "").trim().toLowerCase();
+          var rowStyle = String(rowArr[3] || "").trim().toLowerCase();
+
+          var matchById = targetId && rowId && rowId === targetId;
+          var matchByStyleModel = !matchById && targetStyle && targetModel && rowStyle === targetStyle && rowModel === targetModel;
+          if (matchById || matchByStyleModel) {
+            dSheet.deleteRow(dr + 2);
+            deletedCount++;
+            if (deletedTabs.indexOf(dSheet.getName()) === -1) {
+              deletedTabs.push(dSheet.getName());
+            }
+          }
+        }
+      }
+
+      return ContentService.createTextOutput(JSON.stringify({
+        success: true,
+        deleted: true,
+        deletedCount: deletedCount,
+        tabs: deletedTabs,
+        version: SCRIPT_VERSION
+      })).setMimeType(ContentService.MimeType.JSON);
     }
     
     // 5. Identify the target sheet (Category / Series based: Active wear, LW, SW, General)

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { supabase } from '../lib/supabase';
 import { db } from '../lib/firebase';
-import { collection, query, where, getDocs, orderBy, limit } from 'firebase/firestore';
+import { collection, query, where, getDocs, orderBy, limit, doc, deleteDoc } from 'firebase/firestore';
 import { Button } from './ui/button';
 import {
   Loader2,
@@ -19,6 +19,7 @@ import {
   X,
   BellRing,
   Send,
+  Trash2,
 } from 'lucide-react';
 import { Input } from './ui/input';
 import { toast } from 'sonner';
@@ -26,10 +27,15 @@ import {
   syncFullSubmissionToGoogleSheets,
   sendReminderMailToModel,
   buildModelFeedbackLink,
+  getActiveSheetId,
+  getSheetTabNames,
+  deleteRecordFromGoogleSheets,
 } from '../services/googleSheetsService';
 import { GoogleSheetsModal } from './GoogleSheetsModal';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
 import { extractPhotoUrl } from '../lib/image-utils';
+import { getLocalModels } from '../lib/models-service';
+import { getSeriesFromStyleNumber } from '../lib/series-utils';
 
 interface Submission {
   id: string;
@@ -170,6 +176,8 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
   const [reminderMessage, setReminderMessage] = useState('');
   const [reminderCustomized, setReminderCustomized] = useState(false);
   const [sendingReminder, setSendingReminder] = useState(false);
+  const [confirmDeleteAId, setConfirmDeleteAId] = useState<string | null>(null);
+  const [deletingAId, setDeletingAId] = useState<string | null>(null);
 
   const getDefaultReminderQuote = (styleNo: string, round: string) =>
     `Just a gentle reminder — we are waiting for your Round ${round} fit comments on Style ${styleNo}. Your quick feedback helps us stay on schedule for the next fitting stage. Thank you!`;
@@ -227,6 +235,73 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
     }
   };
 
+  const handleDeleteAssignment = async (
+    sub: Submission,
+    assignment: NonNullable<Submission['assignments']>[number]
+  ) => {
+    setDeletingAId(assignment.id);
+    setConfirmDeleteAId(null);
+    try {
+      // 1. Delete from Supabase (best-effort; also clean up empty parent submission)
+      try {
+        await supabase.from('assignments').delete().eq('id', assignment.id);
+        const remainingCount = (sub.assignments || []).filter((a) => a.id !== assignment.id).length;
+        if (remainingCount === 0 && !sub.id.startsWith('sheet-sub-')) {
+          await supabase.from('submissions').delete().eq('id', sub.id);
+        }
+      } catch (supaErr) {
+        console.warn('Supabase assignment delete skipped:', supaErr);
+      }
+
+      // 2. Delete from Firestore (best-effort)
+      try {
+        await deleteDoc(doc(db, 'assignments', assignment.id));
+      } catch (_) {}
+
+      // 3. Delete matching row from Google Sheet (requires updated v4.1 Apps Script)
+      const sheetRes = await deleteRecordFromGoogleSheets({
+        assignmentId: assignment.id,
+        styleNo: sub.style_number,
+        modelName: assignment.model_name,
+        series: sub.series,
+      });
+
+      // 4. Immediately update UI state and local cache
+      setSubmissions((prev) => {
+        const updated = prev
+          .map((s) => {
+            if (s.id !== sub.id) return s;
+            const remaining = (s.assignments || []).filter((a) => a.id !== assignment.id);
+            return { ...s, assignments: remaining };
+          })
+          .filter((s) => (s.assignments || []).length > 0);
+        try {
+          localStorage.setItem('history_cache', JSON.stringify(updated));
+        } catch (_) {}
+        return updated;
+      });
+
+      setFullSizeSub((prev) => {
+        if (!prev || prev.id !== sub.id) return prev;
+        const remaining = (prev.assignments || []).filter((a) => a.id !== assignment.id);
+        return remaining.length > 0 ? { ...prev, assignments: remaining } : null;
+      });
+
+      if (sheetRes.deleted) {
+        toast.success(`Deleted ${assignment.model_name} from ${sub.style_number} (App & Google Sheet).`);
+      } else {
+        toast.warning(
+          `Removed ${assignment.model_name} from app view. Please delete this row in Google Sheet (or update Code.gs) so it doesn't return on refresh.`,
+          { duration: 6000 }
+        );
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete model row.');
+    } finally {
+      setDeletingAId(null);
+    }
+  };
+
   const getRoundDate = (assignment: any, round: string) => {
     const rData = assignment[`round${round}`];
     if (rData && rData.given_for_fit_date) return rData.given_for_fit_date;
@@ -241,9 +316,279 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
     return '-';
   };
 
+  const parseSheetDateToIso = (raw: string, fallbackOffsetMs: number = 0): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) {
+      return new Date(Date.now() - fallbackOffsetMs).toISOString();
+    }
+    // Match DD/MM/YYYY with optional time
+    const dmy = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?/i);
+    if (dmy) {
+      const day = Number(dmy[1]);
+      const month = Number(dmy[2]) - 1;
+      const year = Number(dmy[3]);
+      let hours = dmy[4] ? Number(dmy[4]) : 12;
+      const mins = dmy[5] ? Number(dmy[5]) : 0;
+      const secs = dmy[6] ? Number(dmy[6]) : 0;
+      const ampm = dmy[7]?.toUpperCase();
+      if (ampm === 'PM' && hours < 12) hours += 12;
+      if (ampm === 'AM' && hours === 12) hours = 0;
+      const parsed = new Date(year, month, day, hours, mins, secs);
+      if (!isNaN(parsed.getTime())) return parsed.toISOString();
+    }
+    const ts = Date.parse(trimmed);
+    if (!isNaN(ts)) return new Date(ts).toISOString();
+    return new Date(Date.now() - fallbackOffsetMs).toISOString();
+  };
+
+  const fetchAllSubmissionsFromGoogleSheets = async (): Promise<{
+    loaded: boolean;
+    submissions: Submission[];
+  }> => {
+    const sheetId = getActiveSheetId();
+    if (!sheetId) return { loaded: false, submissions: [] };
+    const localModels = getLocalModels();
+    const findEmailForName = (name: string) => {
+      const clean = (name || '').trim().toLowerCase();
+      if (!clean) return '';
+      const found = localModels.find((m: any) => (m.name || '').trim().toLowerCase() === clean);
+      return found?.email || '';
+    };
+
+    const tabs = await getSheetTabNames(sheetId);
+    let anyTabLoaded = false;
+    const grouped = new Map<string, Submission>();
+    const seenRowKeys = new Set<string>();
+
+    const getCellStr = (cell: any): string => {
+      if (!cell) return '';
+      if (cell.f !== undefined && cell.f !== null && String(cell.f).trim() !== '') return String(cell.f).trim();
+      if (cell.v !== undefined && cell.v !== null) return String(cell.v).trim();
+      return '';
+    };
+
+    const buildRound = (cells: any[], startIdx: number) => {
+      const color = getCellStr(cells[startIdx]);
+      const given = getCellStr(cells[startIdx + 1]);
+      const received = getCellStr(cells[startIdx + 2]);
+      const commentsDate = getCellStr(cells[startIdx + 3]);
+      const beforeWash = getCellStr(cells[startIdx + 4]);
+      const afterWash = getCellStr(cells[startIdx + 5]);
+      const fabricTrims = getCellStr(cells[startIdx + 6]);
+      const feedback = getCellStr(cells[startIdx + 7]);
+      if (!color && !given && !received && !commentsDate && !beforeWash && !afterWash && !fabricTrims && !feedback) {
+        return null;
+      }
+      return {
+        color: color || undefined,
+        given_for_fit_date: given || undefined,
+        received_date: received || undefined,
+        comments_received_date: commentsDate || undefined,
+        before_wash: beforeWash || undefined,
+        after_wash: afterWash || undefined,
+        fabric_trims: fabricTrims || undefined,
+        feedback: feedback || undefined,
+      };
+    };
+
+    await Promise.all(
+      tabs.map(async (tab) => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const res = await fetch(
+            `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`,
+            { signal: controller.signal }
+          );
+          clearTimeout(timer);
+          if (!res.ok) return;
+          const text = await res.text();
+          if (!text.includes('google.visualization.Query.setResponse')) return;
+          const json = JSON.parse(text.substring(47).slice(0, -2));
+          anyTabLoaded = true;
+          const rows = json.table?.rows || [];
+          const totalRows = rows.length;
+
+          rows.forEach((r: any, idx: number) => {
+            const c = r.c || [];
+            const styleNo = getCellStr(c[3]);
+            const modelName = getCellStr(c[1]);
+            if (!styleNo || styleNo.toLowerCase() === 'style no') return;
+
+            const styleKey = styleNo.trim().toLowerCase();
+            const modelKey = modelName.trim().toLowerCase();
+            const recordId = getCellStr(c[49]) || `sheet-${styleKey}-${modelKey || idx}`;
+            const dedupeKey = `${styleKey}::${modelKey}::${recordId}`;
+            if (seenRowKeys.has(dedupeKey)) return;
+            seenRowKeys.add(dedupeKey);
+
+            const sampleType = getCellStr(c[2]);
+            const description = getCellStr(c[4]);
+            const size = getCellStr(c[5]);
+            const r1 = buildRound(c, 6);
+            const r2 = buildRound(c, 14);
+            const r3 = buildRound(c, 22);
+            const r4 = buildRound(c, 30);
+            const r5 = buildRound(c, 38);
+            const tsRaw = getCellStr(c[0]) || r1?.given_for_fit_date || '';
+            const createdIso = parseSheetDateToIso(tsRaw, (totalRows - idx) * 60000);
+            const photoUrl =
+              extractPhotoUrl(c[60]?.v) ||
+              extractPhotoUrl(c[60]?.f) ||
+              extractPhotoUrl(c[62]?.v) ||
+              extractPhotoUrl(c[62]?.f) ||
+              '';
+            const inferredSeries = getSeriesFromStyleNumber(styleNo) || tab;
+
+            const assignmentObj = {
+              id: recordId,
+              model_name: modelName || 'Assigned Model',
+              model_email: findEmailForName(modelName),
+              color: r1?.color || r2?.color || '',
+              size: size || '',
+              round1: r1,
+              round2: r2,
+              round3: r3,
+              round4: r4,
+              round5: r5,
+            };
+
+            const existing = grouped.get(styleKey);
+            if (existing) {
+              if (!existing.assignments) existing.assignments = [];
+              const dup = existing.assignments.some(
+                (a) =>
+                  a.id === assignmentObj.id ||
+                  (a.model_name.trim().toLowerCase() === modelKey && modelKey !== '')
+              );
+              if (!dup) existing.assignments.push(assignmentObj);
+              if (!existing.sample_photo_url && photoUrl) existing.sample_photo_url = photoUrl;
+              if (new Date(createdIso).getTime() > new Date(existing.created_at).getTime()) {
+                existing.created_at = createdIso;
+              }
+            } else {
+              grouped.set(styleKey, {
+                id: `sheet-sub-${styleKey}`,
+                style_number: styleNo,
+                type_of_sample: sampleType || 'Sample',
+                description: description || '',
+                series: inferredSeries,
+                created_at: createdIso,
+                submitted_by: 'Google Sheet',
+                sample_photo_url: photoUrl || undefined,
+                assignments: [assignmentObj],
+              });
+            }
+          });
+        } catch (_) {}
+      })
+    );
+
+    return { loaded: anyTabLoaded, submissions: Array.from(grouped.values()) };
+  };
+
+  const reconcileWithGoogleSheet = (
+    primary: Submission[],
+    sheetResult: { loaded: boolean; submissions: Submission[] }
+  ): Submission[] => {
+    const metaByStyle = new Map<string, Submission>();
+    const addMeta = (sub: Submission) => {
+      const styleKey = (sub.style_number || '').trim().toLowerCase();
+      if (!styleKey) return;
+      const existing = metaByStyle.get(styleKey);
+      if (!existing) {
+        metaByStyle.set(styleKey, sub);
+      } else {
+        if (!existing.sample_photo_url && sub.sample_photo_url) {
+          existing.sample_photo_url = sub.sample_photo_url;
+        }
+        const mergedAss = [...(existing.assignments || [])];
+        for (const inc of sub.assignments || []) {
+          const exists = mergedAss.some(
+            (a) =>
+              a.id === inc.id ||
+              (a.model_name || '').trim().toLowerCase() === (inc.model_name || '').trim().toLowerCase()
+          );
+          if (!exists) mergedAss.push(inc);
+        }
+        existing.assignments = mergedAss;
+      }
+    };
+
+    primary.forEach(addMeta);
+    try {
+      const rawHist = localStorage.getItem('history_cache');
+      if (rawHist) {
+        const cached = JSON.parse(rawHist);
+        if (Array.isArray(cached)) cached.forEach(addMeta);
+      }
+    } catch (_) {}
+
+    // When Google Sheet loaded cleanly, treat Google Sheet as the single source of truth
+    // so only models/rows actually present in Google Sheet are shown in History.
+    if (sheetResult.loaded && sheetResult.submissions.length > 0) {
+      const reconciled: Submission[] = sheetResult.submissions.map((sheetSub) => {
+        const styleKey = (sheetSub.style_number || '').trim().toLowerCase();
+        const meta = metaByStyle.get(styleKey);
+        const metaAssignments = meta?.assignments || [];
+
+        const reconciledAssignments = (sheetSub.assignments || []).map((sa) => {
+          const saModelKey = (sa.model_name || '').trim().toLowerCase();
+          const matched = metaAssignments.find(
+            (ma) =>
+              (sa.id && ma.id && ma.id === sa.id) ||
+              (saModelKey && (ma.model_name || '').trim().toLowerCase() === saModelKey)
+          );
+          if (!matched) return sa;
+          return {
+            ...matched,
+            size: sa.size || matched.size,
+            color: sa.color || matched.color,
+            model_email: matched.model_email || sa.model_email,
+            round1: sa.round1 ? { ...(matched.round1 || {}), ...sa.round1 } : matched.round1,
+            round2: sa.round2 ? { ...(matched.round2 || {}), ...sa.round2 } : matched.round2,
+            round3: sa.round3 ? { ...(matched.round3 || {}), ...sa.round3 } : matched.round3,
+            round4: sa.round4 ? { ...(matched.round4 || {}), ...sa.round4 } : matched.round4,
+            round5: sa.round5 ? { ...(matched.round5 || {}), ...sa.round5 } : matched.round5,
+          };
+        });
+
+        return {
+          id: meta && !meta.id.startsWith('sheet-sub-') ? meta.id : sheetSub.id,
+          style_number: sheetSub.style_number,
+          type_of_sample: sheetSub.type_of_sample || meta?.type_of_sample || 'Sample',
+          description: sheetSub.description || meta?.description || '',
+          series: sheetSub.series || meta?.series || 'General',
+          created_at: meta?.created_at || sheetSub.created_at,
+          submitted_by: meta?.submitted_by || sheetSub.submitted_by || 'Google Sheet',
+          sample_photo_url: meta?.sample_photo_url || sheetSub.sample_photo_url,
+          assignments: reconciledAssignments,
+        };
+      });
+
+      return reconciled.sort(
+        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+    }
+
+    // If Google Sheet returned valid empty state (no rows at all), show empty list
+    if (sheetResult.loaded && sheetResult.submissions.length === 0) {
+      return [];
+    }
+
+    // Offline fallback: Google Sheet could not be reached
+    return Array.from(metaByStyle.values()).sort(
+      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    );
+  };
+
   const fetchSubmissions = async () => {
     setLoading(true);
     setSupabaseFailed(false);
+    const sheetPromise = fetchAllSubmissionsFromGoogleSheets().catch(() => ({
+      loaded: false,
+      submissions: [] as Submission[],
+    }));
     try {
       // Try Supabase first with join for assignments
       const { data, error } = await supabase
@@ -261,10 +606,12 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
       }
 
       if (data) {
-        setSubmissions(data as any);
+        const sheetResult = await sheetPromise;
+        const merged = reconcileWithGoogleSheet(data as any, sheetResult);
+        setSubmissions(merged);
         setSupabaseFailed(false);
         try {
-          localStorage.setItem('history_cache', JSON.stringify(data));
+          localStorage.setItem('history_cache', JSON.stringify(merged));
         } catch (_) {}
       }
     } catch (err) {
@@ -325,7 +672,7 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
               });
             });
           } catch (chunkErr) {
-            console.error("Failed to fetch assignment chunk:", chunkErr);
+            console.warn("Failed to fetch assignment chunk:", chunkErr);
           }
         }
 
@@ -372,34 +719,23 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
           };
         });
 
-        // Sort in-memory to preserve chrono order if ordered query fell back
-        docs.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-        if (docs.length > 0) {
-          setSubmissions(docs);
-        } else {
-          // Check local cache if Firestore returned 0 docs
-          const rawHist = localStorage.getItem('history_cache');
-          if (rawHist) {
-            try {
-              const cached = JSON.parse(rawHist);
-              if (Array.isArray(cached) && cached.length > 0) {
-                setSubmissions(cached);
-              }
-            } catch (_) {}
-          }
-        }
+        // Sort in-memory and reconcile strictly with Google Sheet
+        const sheetResult = await sheetPromise;
+        const merged = reconcileWithGoogleSheet(docs, sheetResult);
+        setSubmissions(merged);
+        try {
+          localStorage.setItem('history_cache', JSON.stringify(merged));
+        } catch (_) {}
       } catch (fErr) {
-        console.error("Firestore history fallback also failed:", fErr);
-        const rawHist = localStorage.getItem('history_cache');
-        if (rawHist) {
+        console.warn("Firestore history fallback unavailable:", fErr);
+        const sheetResult = await sheetPromise;
+        const merged = reconcileWithGoogleSheet([], sheetResult);
+        setSubmissions(merged);
+        if (sheetResult.loaded || merged.length > 0) {
           try {
-            const cached = JSON.parse(rawHist);
-            if (Array.isArray(cached) && cached.length > 0) {
-              setSubmissions(cached);
-              return;
-            }
+            localStorage.setItem('history_cache', JSON.stringify(merged));
           } catch (_) {}
+          return;
         }
         toast.error("Failed to load submission history");
       }
@@ -553,7 +889,7 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
     linkRound: '1' | '2' | '3' | '4' | '5',
     isFullSize: boolean
   ) => (
-    <table className={`w-full ${isFullSize ? 'min-w-[1740px]' : 'min-w-[1660px]'} border-separate border-spacing-0 text-sm`}>
+    <table className={`w-full ${isFullSize ? 'min-w-[1800px]' : 'min-w-[1720px]'} border-separate border-spacing-0 text-sm`}>
       <thead className="bg-slate-100 text-slate-800 sticky top-0 z-30">
         <tr>
           <th className="sticky left-0 z-40 bg-slate-100 text-slate-900 font-semibold text-xs px-4 py-3 text-left border-b border-r-2 border-slate-300 min-w-[175px] max-w-[175px] w-[175px] shadow-[4px_0_10px_-3px_rgba(15,23,42,0.12)] select-none">
@@ -595,8 +931,8 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
           <th className="text-[11px] font-semibold uppercase tracking-wide py-3 px-2 text-center text-rose-800 bg-rose-50 border-b border-r border-slate-200 min-w-[96px]">
             R5 Color
           </th>
-          <th className="text-[11px] font-semibold uppercase tracking-wide py-3 px-3 text-center bg-slate-100 text-slate-700 border-b border-slate-200 min-w-[275px]">
-            R{linkRound} Link &amp; Reminder
+          <th className="text-[11px] font-semibold uppercase tracking-wide py-3 px-3 text-center bg-slate-100 text-slate-700 border-b border-slate-200 min-w-[330px]">
+            R{linkRound} Actions
           </th>
         </tr>
       </thead>
@@ -682,6 +1018,44 @@ export function HistoryTab({ onEdit }: HistoryTabProps) {
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
+                    {confirmDeleteAId === a.id ? (
+                      <div className="inline-flex items-center gap-1 ml-1 pl-1.5 border-l border-slate-200">
+                        <span className="text-[11px] font-medium text-rose-700">Delete?</span>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={deletingAId === a.id}
+                          className="h-6 text-[11px] px-2"
+                          onClick={() => handleDeleteAssignment(sub, a)}
+                        >
+                          Yes
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={deletingAId === a.id}
+                          className="h-6 text-[11px] px-2 border-slate-300"
+                          onClick={() => setConfirmDeleteAId(null)}
+                        >
+                          No
+                        </Button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={deletingAId === a.id}
+                        onClick={() => setConfirmDeleteAId(a.id)}
+                        className="inline-flex items-center justify-center h-7 w-7 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors ml-0.5"
+                        title={`Delete ${a.model_name} row from ${sub.style_number}`}
+                        aria-label={`Delete ${a.model_name} row`}
+                      >
+                        {deletingAId === a.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
