@@ -359,67 +359,109 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
     setLoadingData(true);
     try {
       console.log(`Loading submission: ${id} for Round ${round}`);
+
+      const fetchWithTimeout = <T,>(promise: Promise<T>, ms: number = 4000): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Request timed out')), ms))
+        ]);
       
-      // 1. Try Supabase for Submission
-      const { data: sub, error: subErr } = await supabase
-        .from('submissions')
-        .select('*') // Select all but handle missing gracefully
-        .eq('id', id)
-        .maybeSingle();
-      
-      // 2. Try Supabase for Assignments - Fetch all columns to preserve feedback during rounds
-      const { data: ass, error: assErr } = await supabase
-        .from('assignments')
-        .select('*')
-        .eq('submission_id', id);
+      // 1. Try Supabase for Submission & Assignments
+      let finalSub: any = null;
+      let finalAss: any = null;
+      try {
+        const [{ data: sub, error: subErr }, { data: ass, error: assErr }] = await Promise.all([
+          supabase.from('submissions').select('*').eq('id', id).maybeSingle(),
+          supabase.from('assignments').select('*').eq('submission_id', id)
+        ]);
 
-      if (subErr) console.log("Supabase sub fetch error ignored:", subErr.message);
-      if (assErr) console.log("Supabase ass fetch error ignored:", assErr.message);
+        if (subErr) console.log("Supabase sub fetch error ignored:", subErr.message);
+        if (assErr) console.log("Supabase ass fetch error ignored:", assErr.message);
 
-      // Firestore Fallback if any Supabase fetch failed or returned nothing
-      let finalSub: any = sub;
-      let finalAss: any = ass;
+        finalSub = sub;
+        finalAss = ass;
+      } catch (supaErr: any) {
+        console.warn("Supabase fetch skipped:", supaErr?.message || supaErr);
+      }
 
-      if (!finalSub) {
-        console.log("Firestore fallback for submission...");
-        const subDoc = await getDoc(doc(db, 'submissions', id));
-        if (subDoc.exists()) {
-          const d = subDoc.data();
-          finalSub = {
-            id: d.id,
-            type_of_sample: d.type_of_sample,
-            style_number: d.style_number,
-            description: d.description,
-            series: d.series,
-            submitted_by: d.submitted_by,
-            sample_photo_url: d.sample_photo_url || d.sample_photo || d.attachments
-          };
+      // 2. Firestore Fallback (guarded against offline / unavailable client errors)
+      if (!finalSub && db) {
+        try {
+          console.log("Firestore fallback for submission...");
+          const subDoc = await fetchWithTimeout(getDoc(doc(db, 'submissions', id)));
+          if (subDoc && subDoc.exists()) {
+            const d = subDoc.data();
+            finalSub = {
+              id: d.id,
+              type_of_sample: d.type_of_sample,
+              style_number: d.style_number,
+              description: d.description,
+              series: d.series,
+              submitted_by: d.submitted_by,
+              sample_photo_url: d.sample_photo_url || d.sample_photo || d.attachments
+            };
+          }
+        } catch (fsSubErr: any) {
+          console.warn("Firestore submission fallback unavailable:", fsSubErr?.message || fsSubErr);
         }
       }
 
-      if (!finalAss || finalAss.length === 0) {
-        console.log("Firestore fallback for assignments...");
-        const q = query(collection(db, 'assignments'), where('submission_id', '==', id));
-        const querySnapshot = await getDocs(q);
-        const docs: any[] = [];
-        querySnapshot.forEach((doc) => {
-          const d = doc.data();
-          docs.push({
-            id: d.id,
-            model_id: d.model_id,
-            model_name: d.model_name,
-            model_email: d.model_email,
-            color: d.color,
-            size: d.size,
-            given_for_fit_date: d.given_for_fit_date,
-            round1: d.round1,
-            round2: d.round2,
-            round3: d.round3,
-            round4: d.round4,
-            round5: d.round5
+      if ((!finalAss || finalAss.length === 0) && db) {
+        try {
+          console.log("Firestore fallback for assignments...");
+          const q = query(collection(db, 'assignments'), where('submission_id', '==', id));
+          const querySnapshot = await fetchWithTimeout(getDocs(q));
+          const docs: any[] = [];
+          querySnapshot.forEach((docSnap) => {
+            const d = docSnap.data();
+            docs.push({
+              id: d.id,
+              model_id: d.model_id,
+              model_name: d.model_name,
+              model_email: d.model_email,
+              color: d.color,
+              size: d.size,
+              given_for_fit_date: d.given_for_fit_date,
+              round1: d.round1,
+              round2: d.round2,
+              round3: d.round3,
+              round4: d.round4,
+              round5: d.round5
+            });
           });
-        });
-        finalAss = docs;
+          finalAss = docs;
+        } catch (fsAssErr: any) {
+          console.warn("Firestore assignments fallback unavailable:", fsAssErr?.message || fsAssErr);
+        }
+      }
+
+      // 3. Local cache fallback (e.g. when Firestore client is offline)
+      if (!finalSub || !finalAss || finalAss.length === 0) {
+        try {
+          const cachedRaw = localStorage.getItem('history_cache');
+          if (cachedRaw) {
+            const cachedList = JSON.parse(cachedRaw);
+            if (Array.isArray(cachedList)) {
+              const cachedSub = cachedList.find((item: any) => item && item.id === id);
+              if (cachedSub) {
+                if (!finalSub) {
+                  finalSub = {
+                    id: cachedSub.id,
+                    type_of_sample: cachedSub.type_of_sample,
+                    style_number: cachedSub.style_number,
+                    description: cachedSub.description,
+                    series: cachedSub.series,
+                    submitted_by: cachedSub.submitted_by,
+                    sample_photo_url: cachedSub.sample_photo_url || cachedSub.sample_photo || cachedSub.attachments
+                  };
+                }
+                if ((!finalAss || finalAss.length === 0) && Array.isArray(cachedSub.assignments)) {
+                  finalAss = cachedSub.assignments;
+                }
+              }
+            }
+          }
+        } catch (_) {}
       }
 
       // Populate state
@@ -536,9 +578,9 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
       } else {
         console.warn("No assignments found for submission ID:", id);
       }
-    } catch (err) {
-      console.error("Critical error loading existing submission:", err);
-      toast.error("Failed to load existing data");
+    } catch (err: any) {
+      console.warn("Error loading existing submission:", err?.message || err);
+      toast.error("Failed to load existing data. Please check your connection and try again.");
     } finally {
       setLoadingData(false);
     }
