@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { getSeriesFromStyleNumber } from '../lib/series-utils';
 import { v4 as uuidv4 } from 'uuid';
 import { isValidUuid } from '../lib/models-service';
-import { saveToGoogleSheets } from '../services/googleSheetsService';
+import { saveToGoogleSheets, getPublicAppBaseUrl, buildModelFeedbackLink, formatToDDMMYYYY } from '../services/googleSheetsService';
 import { compressImage, uploadImageToStorage, extractPhotoUrl } from '../lib/image-utils';
 import { db, auth, safeFirestoreWrite, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut } from '../lib/firebase';
 import { doc, setDoc, getDoc, getDocs, collection, query, where, serverTimestamp } from 'firebase/firestore';
@@ -764,23 +764,8 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         }
       }
 
-      // Determine the base URL for links
-      let appBaseUrl = window.location.origin;
-      const envAppUrl = import.meta.env.VITE_APP_URL;
-      
-      console.log("FormTab: DEBUG - VITE_APP_URL:", envAppUrl);
-
-      // Provide absolute preference to VITE_APP_URL if configured by user
-      if (envAppUrl && envAppUrl !== 'undefined' && envAppUrl.length > 5) {
-        console.log("FormTab: Using VITE_APP_URL priority:", envAppUrl);
-        appBaseUrl = envAppUrl;
-      }
-      
-      if (appBaseUrl.endsWith('/')) {
-        appBaseUrl = appBaseUrl.slice(0, -1);
-      }
-      
-      const modelFeedbackBaseUrl = appBaseUrl; 
+      // Determine the publicly accessible base URL for model links (never emits private ais-dev- URLs)
+      const modelFeedbackBaseUrl = getPublicAppBaseUrl(); 
         
       const userEmail = currentUser?.email || 'admin@fitcomment.com'; 
       const userName = currentUser?.displayName || userEmail;
@@ -807,15 +792,29 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         // Use existing assignment ID if available, otherwise deterministic ID
         // This guarantees updating the exact same row in database and Google Sheets (Column AX)
         const finalAId = a.id || getDeterministicId(submissionId!, a.modelEmail);
-        // Only pass samplePhoto URL parameter if it is a real permanent link (Google Drive / Supabase)
-        const isPermLink = finalPhotoUrl && (finalPhotoUrl.includes('googleusercontent.com') || finalPhotoUrl.includes('drive.google.com') || finalPhotoUrl.includes('supabase'));
-        const photoParam = isPermLink ? `&samplePhoto=${encodeURIComponent(finalPhotoUrl)}` : '';
-        
-        const r1Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=1${photoParam}`;
-        const r2Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=2${photoParam}`;
-        const r3Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=3${photoParam}`;
-        const r4Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=4${photoParam}`;
-        const r5Link = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${finalAId}&round=5${photoParam}`;
+        const linkBaseMeta = {
+          styleNo: styleNo.trim(),
+          sampleType: typeOfSample,
+          modelName: a.modelName,
+          size: a.size,
+          desc: description,
+        };
+        const getRoundDateVal = (r: string) => {
+          if (currentRound === r) return formatToDDMMYYYY(a.givenForFitDate);
+          const rd = (a as any)[`round${r}Data`];
+          return formatToDDMMYYYY(rd?.given_for_fit_date || '');
+        };
+        const getRoundColorVal = (r: string) => {
+          if (currentRound === r) return a.color;
+          const rd = (a as any)[`round${r}Data`];
+          return rd?.color || a.color;
+        };
+
+        const r1Link = buildModelFeedbackLink(submissionId!, finalAId, '1', finalPhotoUrl, { ...linkBaseMeta, color: getRoundColorVal('1'), givenDate: getRoundDateVal('1') });
+        const r2Link = buildModelFeedbackLink(submissionId!, finalAId, '2', finalPhotoUrl, { ...linkBaseMeta, color: getRoundColorVal('2'), givenDate: getRoundDateVal('2') });
+        const r3Link = buildModelFeedbackLink(submissionId!, finalAId, '3', finalPhotoUrl, { ...linkBaseMeta, color: getRoundColorVal('3'), givenDate: getRoundDateVal('3') });
+        const r4Link = buildModelFeedbackLink(submissionId!, finalAId, '4', finalPhotoUrl, { ...linkBaseMeta, color: getRoundColorVal('4'), givenDate: getRoundDateVal('4') });
+        const r5Link = buildModelFeedbackLink(submissionId!, finalAId, '5', finalPhotoUrl, { ...linkBaseMeta, color: getRoundColorVal('5'), givenDate: getRoundDateVal('5') });
         return { ...a, id: finalAId, r1Link, r2Link, r3Link, r4Link, r5Link };
       });
 
@@ -855,9 +854,9 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         console.warn("Models sync to Supabase skipped:", mEx);
       }
 
-      // 1. Supabase Submission (avoid oversized raw base64 blocking DB upsert)
+      // 1. Supabase Submission (prefer permanent HTTP URL; keep compressed base64 as fallback so History shows photo even before Drive upload returns)
       const isBase64Photo = Boolean(finalPhotoUrl && finalPhotoUrl.startsWith('data:image'));
-      const supaPhotoUrl = isBase64Photo ? null : (finalPhotoUrl || null);
+      const supaPhotoUrl = finalPhotoUrl || null;
       const { error: subErr } = await supabase.from('submissions').upsert({
         id: submissionId,
         style_number: styleNo.trim(),
@@ -866,7 +865,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         series: series || 'General',
         submitted_by: userEmail,
         sample_photo_url: supaPhotoUrl,
-        attachments: supaPhotoUrl ? [supaPhotoUrl] : null
+        attachments: supaPhotoUrl && !isBase64Photo ? [supaPhotoUrl] : null
       });
       if (subErr) {
         console.warn("Supabase submission upsert warning, retrying core fields:", subErr.message);
@@ -930,7 +929,7 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           r4_link: a.r4Link,
           r5_link: a.r5Link,
           given_for_fit_date: a.givenForFitDate,
-          attachments: finalPhotoUrl ? [finalPhotoUrl] : null,
+          attachments: supaPhotoUrl ? [supaPhotoUrl] : null,
           // Preserve and update feedback data per round
           round1: r1 || null,
           round2: r2 || null,
@@ -1066,17 +1065,19 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
           description: description,
           size: a.size,
           color: a.color,
+          givenDate: formatToDDMMYYYY(a.givenForFitDate),
+          givenForFitDate: formatToDDMMYYYY(a.givenForFitDate),
           round: currentRound,
           "B": a.modelName || "",
           "C": typeOfSample || "",
           "D": styleNo.trim() || "",
           "E": description || "",
           "F": a.size || "",
-          ...(currentRound === '1' ? { "G": a.color || "", "H": a.givenForFitDate || "" } : {}),
-          ...(currentRound === '2' ? { "O": a.color || "", "P": a.givenForFitDate || "" } : {}),
-          ...(currentRound === '3' ? { "W": a.color || "", "X": a.givenForFitDate || "" } : {}),
-          ...(currentRound === '4' ? { "AE": a.color || "", "AF": a.givenForFitDate || "" } : {}),
-          ...(currentRound === '5' ? { "AM": a.color || "", "AN": a.givenForFitDate || "" } : {}),
+          ...(currentRound === '1' ? { "G": a.color || "", "H": formatToDDMMYYYY(a.givenForFitDate) || "" } : {}),
+          ...(currentRound === '2' ? { "O": a.color || "", "P": formatToDDMMYYYY(a.givenForFitDate) || "" } : {}),
+          ...(currentRound === '3' ? { "W": a.color || "", "X": formatToDDMMYYYY(a.givenForFitDate) || "" } : {}),
+          ...(currentRound === '4' ? { "AE": a.color || "", "AF": formatToDDMMYYYY(a.givenForFitDate) || "" } : {}),
+          ...(currentRound === '5' ? { "AM": a.color || "", "AN": formatToDDMMYYYY(a.givenForFitDate) || "" } : {}),
           link: currentLink,
           responseUrl: currentLink,
           tabName: series || "General",
@@ -1097,6 +1098,33 @@ export function FormTab({ modelPool, loadingModels, refreshModels }: FormTabProp
         };
         return saveToGoogleSheets(payload);
       }));
+
+      // If Apps Script uploaded a Drive photo and returned a permanent URL, store it for History & Model links
+      const returnedDriveUrl = results.find(
+        (r) => r.samplePhotoUrl && r.samplePhotoUrl.startsWith('http')
+      )?.samplePhotoUrl;
+      if (returnedDriveUrl && (!finalPhotoUrl || finalPhotoUrl.startsWith('data:image'))) {
+        finalPhotoUrl = returnedDriveUrl;
+        setSamplePhotoUrl(returnedDriveUrl);
+        try {
+          await supabase
+            .from('submissions')
+            .update({ sample_photo_url: returnedDriveUrl, attachments: [returnedDriveUrl] })
+            .eq('id', submissionId);
+        } catch (_) {}
+        try {
+          const rawCache = localStorage.getItem('history_cache');
+          if (rawCache) {
+            const list = JSON.parse(rawCache);
+            if (Array.isArray(list)) {
+              const updated = list.map((item: any) =>
+                item.id === submissionId ? { ...item, sample_photo_url: returnedDriveUrl } : item
+              );
+              localStorage.setItem('history_cache', JSON.stringify(updated));
+            }
+          }
+        } catch (_) {}
+      }
 
       const allSuccess = results.every(r => r.success);
 

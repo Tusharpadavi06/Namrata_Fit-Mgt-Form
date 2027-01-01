@@ -74,6 +74,26 @@ export function setActiveSheetId(id: string) {
   } catch (_) {}
 }
 
+/**
+ * Returns the publicly accessible app base URL for model feedback links.
+ * Uses VITE_APP_URL if configured, and automatically switches private AI Studio
+ * dev URLs (ais-dev-*) to the shared URL (ais-pre-*) so models never hit 403.
+ */
+export function getPublicAppBaseUrl(): string {
+  const envAppUrl = import.meta.env.VITE_APP_URL;
+  if (envAppUrl && envAppUrl !== "undefined" && envAppUrl.trim().length > 5) {
+    return envAppUrl.trim().replace(/\/$/, "");
+  }
+  if (typeof window !== "undefined" && window.location?.origin) {
+    let origin = window.location.origin.replace(/\/$/, "");
+    if (origin.includes("://ais-dev-")) {
+      origin = origin.replace("://ais-dev-", "://ais-pre-");
+    }
+    return origin;
+  }
+  return "";
+}
+
 export interface SaveResult {
   success: boolean;
   status?: number;
@@ -82,6 +102,7 @@ export interface SaveResult {
   result?: string;
   deleted?: boolean;
   deletedCount?: number;
+  samplePhotoUrl?: string;
 }
 
 /**
@@ -125,6 +146,7 @@ export async function saveToGoogleSheets(data: any): Promise<SaveResult> {
         result: resJson.result,
         deleted: resJson.deleted === true,
         deletedCount: typeof resJson.deletedCount === "number" ? resJson.deletedCount : undefined,
+        samplePhotoUrl: typeof resJson.samplePhotoUrl === "string" ? resJson.samplePhotoUrl : undefined,
       };
     }
 
@@ -293,12 +315,7 @@ export async function syncFullSubmissionToGoogleSheets(
     const r4 = a.round4 || {};
     const r5 = a.round5 || {};
 
-    let appBaseUrl = window.location.origin;
-    const envAppUrl = import.meta.env.VITE_APP_URL;
-    if (envAppUrl && envAppUrl !== "undefined" && envAppUrl.length > 5) {
-      appBaseUrl = envAppUrl.replace(/\/$/, "");
-    }
-
+    const appBaseUrl = getPublicAppBaseUrl();
     const currentLink = `${appBaseUrl}/?submissionId=${submission.id}&assignmentId=${a.id}&round=${round}`;
 
     const payload = {
@@ -409,6 +426,81 @@ export async function syncFullSubmissionToGoogleSheets(
   };
 }
 
+/**
+ * Normalizes any supported date representation into DD/MM/YYYY without US month/day flipping.
+ * Handles DD/MM/YYYY, YYYY-MM-DD, Google gviz Date(y,m,d), and ISO timestamps.
+ */
+export function formatToDDMMYYYY(val?: string | Date | null): string {
+  if (!val) return "";
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return "";
+    const dd = String(val.getDate()).padStart(2, "0");
+    const mm = String(val.getMonth() + 1).padStart(2, "0");
+    const yyyy = val.getFullYear();
+    return `${dd}/${mm}/${yyyy}`;
+  }
+  const s = String(val).trim();
+  const lower = s.toLowerCase();
+  if (!s || lower === "-" || lower === "null" || lower === "undefined" || lower.includes("nan")) {
+    return "";
+  }
+
+  // Google gviz Date(year, monthIndex, day)
+  const gviz = s.match(/^Date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})/);
+  if (gviz) {
+    const yyyy = gviz[1];
+    const mm = String(parseInt(gviz[2], 10) + 1).padStart(2, "0");
+    const dd = String(parseInt(gviz[3], 10)).padStart(2, "0");
+    return `${dd}/${mm}/${yyyy}`;
+  }
+
+  // YYYY-MM-DD (optionally followed by time)
+  const isoDate = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/);
+  if (isoDate) {
+    const yyyy = isoDate[1];
+    const mm = String(parseInt(isoDate[2], 10)).padStart(2, "0");
+    const dd = String(parseInt(isoDate[3], 10)).padStart(2, "0");
+    return `${dd}/${mm}/${yyyy}`;
+  }
+
+  // DD/MM/YYYY or D/M/YYYY or DD-MM-YYYY (strip trailing time if present)
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[,\s].*)?$/);
+  if (dmy) {
+    let p1 = parseInt(dmy[1], 10);
+    let p2 = parseInt(dmy[2], 10);
+    const yyyy = dmy[3];
+    // Keep DD/MM/YYYY order unless p2 > 12 clearly proves MM/DD/YYYY from US sheet display
+    if (p2 > 12 && p1 <= 12) {
+      const tmp = p1;
+      p1 = p2;
+      p2 = tmp;
+    }
+    if (p1 >= 1 && p1 <= 31 && p2 >= 1 && p2 <= 12) {
+      return `${String(p1).padStart(2, "0")}/${String(p2).padStart(2, "0")}/${yyyy}`;
+    }
+  }
+
+  const parsed = Date.parse(s);
+  if (!isNaN(parsed)) {
+    const d = new Date(parsed);
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const yyyy = d.getFullYear();
+    return `${dd}/${mm}/${yyyy}`;
+  }
+  return s;
+}
+
+export interface FeedbackLinkMeta {
+  styleNo?: string;
+  sampleType?: string;
+  modelName?: string;
+  size?: string;
+  color?: string;
+  givenDate?: string;
+  desc?: string;
+}
+
 export interface ReminderMailParams {
   submissionId: string;
   assignmentId: string;
@@ -418,50 +510,90 @@ export interface ReminderMailParams {
   sampleType: string;
   size: string;
   color: string;
+  givenDate?: string;
   description?: string;
-  round: '1' | '2' | '3' | '4' | '5';
-  reminderMessage: string;
+  round: "1" | "2" | "3" | "4" | "5";
+  reminderMessage?: string;
+  isReminder?: boolean;
   samplePhotoUrl?: string;
+  samplePhotoBase64?: string;
   senderEmail?: string;
   senderName?: string;
 }
 
 /**
  * Builds the canonical model feedback URL for a given submission, assignment, and round.
+ * Optionally embeds resilient fallback metadata so the form never shows UUID stubs or blank dates.
  */
 export function buildModelFeedbackLink(
   submissionId: string,
   assignmentId: string,
   round: string,
-  samplePhotoUrl?: string
+  samplePhotoUrl?: string,
+  meta?: FeedbackLinkMeta
 ): string {
-  let appBaseUrl = typeof window !== "undefined" ? window.location.origin : "";
-  const envAppUrl = import.meta.env.VITE_APP_URL;
-  if (envAppUrl && envAppUrl !== "undefined" && envAppUrl.length > 5) {
-    appBaseUrl = envAppUrl;
+  const appBaseUrl = getPublicAppBaseUrl();
+  const params = new URLSearchParams();
+  params.set("submissionId", submissionId);
+  params.set("assignmentId", assignmentId);
+  params.set("round", String(round));
+
+  if (meta) {
+    const clean = (v?: string) => {
+      const s = (v || "").trim();
+      return s && s !== "-" && s.toLowerCase() !== "n/a" ? s : "";
+    };
+    const styleNo = clean(meta.styleNo);
+    const sampleType = clean(meta.sampleType);
+    const modelName = clean(meta.modelName);
+    const size = clean(meta.size);
+    const color = clean(meta.color);
+    const givenDate = formatToDDMMYYYY(clean(meta.givenDate));
+    const desc = clean(meta.desc).slice(0, 180);
+    if (styleNo) params.set("styleNo", styleNo);
+    if (sampleType) params.set("sampleType", sampleType);
+    if (modelName) params.set("modelName", modelName);
+    if (size) params.set("size", size);
+    if (color) params.set("color", color);
+    if (givenDate) params.set("givenDate", givenDate);
+    if (desc) params.set("desc", desc);
   }
-  if (appBaseUrl.endsWith("/")) {
-    appBaseUrl = appBaseUrl.slice(0, -1);
-  }
+
   const isPermLink =
     samplePhotoUrl &&
+    samplePhotoUrl.startsWith("http") &&
+    !samplePhotoUrl.includes("ais-dev-") &&
+    !samplePhotoUrl.includes("/uploads/") &&
     (samplePhotoUrl.includes("googleusercontent.com") ||
       samplePhotoUrl.includes("drive.google.com") ||
       samplePhotoUrl.includes("supabase"));
-  const photoParam = isPermLink ? `&samplePhoto=${encodeURIComponent(samplePhotoUrl)}` : "";
-  return `${appBaseUrl}/?submissionId=${submissionId}&assignmentId=${assignmentId}&round=${round}${photoParam}`;
+  if (isPermLink && samplePhotoUrl) {
+    params.set("samplePhoto", samplePhotoUrl);
+  }
+
+  return `${appBaseUrl}/?${params.toString()}`;
 }
 
 /**
- * Sends a reminder email to a specific model for rounds R1–R5 via Google Apps Script
- * without altering existing Google Sheet rows.
+ * Sends either a Reminder Mail (isReminder: true) or a full Round Mail (isReminder: false)
+ * to a specific model for rounds R1–R5 via Google Apps Script without altering Google Sheet rows.
  */
 export async function sendReminderMailToModel(params: ReminderMailParams): Promise<SaveResult> {
+  const formattedGivenDate = formatToDDMMYYYY(params.givenDate);
   const feedbackLink = buildModelFeedbackLink(
     params.submissionId,
     params.assignmentId,
     params.round,
-    params.samplePhotoUrl
+    params.samplePhotoUrl,
+    {
+      styleNo: params.styleNo,
+      sampleType: params.sampleType,
+      modelName: params.modelName,
+      size: params.size,
+      color: params.color,
+      givenDate: formattedGivenDate,
+      desc: params.description,
+    }
   );
 
   let senderEmail = params.senderEmail || "";
@@ -481,10 +613,12 @@ export async function sendReminderMailToModel(params: ReminderMailParams): Promi
     !params.samplePhotoUrl.includes("ais-dev-") &&
     !params.samplePhotoUrl.includes("/uploads/");
 
+  const isReminder = params.isReminder !== false;
+
   return saveToGoogleSheets({
     type: "SEND_MAIL",
-    isReminder: true,
-    reminderMessage: params.reminderMessage,
+    isReminder,
+    reminderMessage: isReminder ? params.reminderMessage || "" : "",
     submissionId: params.submissionId,
     assignmentId: params.assignmentId,
     modelName: params.modelName,
@@ -496,12 +630,20 @@ export async function sendReminderMailToModel(params: ReminderMailParams): Promi
     sampleType: params.sampleType,
     size: params.size || "N/A",
     color: params.color || "N/A",
+    givenDate: formattedGivenDate,
+    givenForFitDate: formattedGivenDate,
     description: params.description || "",
     round: params.round,
     link: feedbackLink,
     responseUrl: feedbackLink,
     samplePhotoUrl: isPermPhoto ? params.samplePhotoUrl : "",
     samplePhoto: isPermPhoto ? params.samplePhotoUrl : "",
+    samplePhotoBase64:
+      params.samplePhotoBase64 && params.samplePhotoBase64.startsWith("data:image")
+        ? params.samplePhotoBase64
+        : !isPermPhoto && params.samplePhotoUrl && params.samplePhotoUrl.startsWith("data:image")
+          ? params.samplePhotoUrl
+          : "",
     senderEmail: senderEmail || undefined,
     senderName,
   });

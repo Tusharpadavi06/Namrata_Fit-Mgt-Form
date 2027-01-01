@@ -37,7 +37,7 @@
 //  8. 1-Click Cleanup & Migration of misplaced photos (fixAndCleanAllPhotoColumns).
 // =========================================================================================
 
-var SCRIPT_VERSION = "v4.1-sheet-delete";
+var SCRIPT_VERSION = "v4.4-photos-batch";
 
 /**
  * ⚡ ONE-CLICK AUTHORIZATION & DIAGNOSTIC FUNCTION
@@ -315,9 +315,21 @@ function doPost_original(e) {
     }
     
     // 8. Handle Sample Garment Photo (Columns BI, BK, BM, BO, BQ)
-    if (data.samplePhoto || data.samplePhotoUrl || data.sample_photo_url || data.sample_photo || data.BI || data.BK || data.BM || data.BO || data.BQ) {
+    var uploadedSampleUrl = "";
+    if (data.samplePhoto || data.samplePhotoUrl || data.sample_photo_url || data.sample_photo || data.samplePhotoBase64 || data.BI || data.BK || data.BM || data.BO || data.BQ) {
       try {
-        handleSamplePhotoAttachment(data, sheet, row);
+        uploadedSampleUrl = handleSamplePhotoAttachment(data, sheet, row) || "";
+        if (uploadedSampleUrl) {
+          data.samplePhotoUrl = uploadedSampleUrl;
+          data.samplePhoto = uploadedSampleUrl;
+          data.sample_photo_url = uploadedSampleUrl;
+          if (data.link && data.link.indexOf("samplePhoto=") === -1) {
+            data.link += (data.link.indexOf("?") > -1 ? "&" : "?") + "samplePhoto=" + encodeURIComponent(uploadedSampleUrl);
+          }
+          if (data.responseUrl && data.responseUrl.indexOf("samplePhoto=") === -1) {
+            data.responseUrl += (data.responseUrl.indexOf("?") > -1 ? "&" : "?") + "samplePhoto=" + encodeURIComponent(uploadedSampleUrl);
+          }
+        }
       } catch (sampleErr) {
         Logger.log("Sample photo handle error: " + sampleErr.message);
       }
@@ -420,7 +432,16 @@ function doPost_original(e) {
     if (data.triggerEmail) {
       sendMail(data);
     }
-    
+
+    if (uploadedSampleUrl) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: true,
+        message: "Success",
+        samplePhotoUrl: uploadedSampleUrl,
+        version: SCRIPT_VERSION
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     return ContentService.createTextOutput("Success").setMimeType(ContentService.MimeType.TEXT);
     
   } catch (err) {
@@ -481,7 +502,7 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
     sheet.setColumnWidth(colIdx, 115);
     cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
     cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + directUrl);
-    return;
+    return directUrl;
   }
 
   // Base64 Data or explicit samplePhotoBase64 - Upload to Drive
@@ -516,7 +537,7 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
         sheet.setColumnWidth(colIdx, 115);
         cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
         cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + saved.directUrl);
-        return;
+        return saved.directUrl;
       }
     } catch (sampleErr) {
       Logger.log("Error in handleSamplePhotoAttachment base64: " + sampleErr.message);
@@ -566,7 +587,7 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
         sheet.setColumnWidth(colIdx, 115);
         cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
         cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n👉 Full HD photo:\n" + driveDirectUrl);
-        return;
+        return driveDirectUrl;
       }
     } catch (fetchErr) {
       Logger.log("UrlFetchApp download error: " + fetchErr.message);
@@ -586,8 +607,9 @@ function handleSamplePhotoAttachment(data, sheet, rowIndex) {
     sheet.setColumnWidth(colIdx, 115);
     cell.setHorizontalAlignment("center").setVerticalAlignment("middle");
     cell.setNote("📸 Sample Garment Photo (Round " + round + "):\n" + cleanUrl2);
-    return;
+    return cleanUrl2;
   }
+  return "";
 }
 
 // Uploads photos to Google Drive and embeds snapshot directly into the cell (Columns BJ, BL, BN, BP, BR)
@@ -1001,6 +1023,33 @@ function updateCell(sheet, row, colName, value) {
       if (strVal.length > 49000) {
         strVal = strVal.substring(0, 49000);
       }
+      var dateCols = ["H","I","J","P","Q","R","X","Y","Z","AF","AG","AH","AN","AO","AP"];
+      var upperCol = String(colName).trim().toUpperCase();
+      if (dateCols.indexOf(upperCol) !== -1) {
+        var dmyMatch = strVal.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+        var ymdMatch = strVal.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+        if (dmyMatch) {
+          var parsedDmy = new Date(Number(dmyMatch[3]), Number(dmyMatch[2]) - 1, Number(dmyMatch[1]));
+          range.setValue(parsedDmy).setNumberFormat("dd/MM/yyyy");
+          return;
+        } else if (ymdMatch) {
+          var parsedYmd = new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
+          range.setValue(parsedYmd).setNumberFormat("dd/MM/yyyy");
+          return;
+        }
+      }
+      if (upperCol === "A") {
+        var tsMatch = strVal.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?)?/i);
+        if (tsMatch) {
+          var th = tsMatch[4] ? Number(tsMatch[4]) : 12;
+          var tAmpm = tsMatch[7] ? tsMatch[7].toLowerCase() : "";
+          if (tAmpm === "pm" && th < 12) th += 12;
+          if (tAmpm === "am" && th === 12) th = 0;
+          var parsedTs = new Date(Number(tsMatch[3]), Number(tsMatch[2]) - 1, Number(tsMatch[1]), th, tsMatch[5] ? Number(tsMatch[5]) : 0, tsMatch[6] ? Number(tsMatch[6]) : 0);
+          range.setValue(parsedTs).setNumberFormat("dd/MM/yyyy hh:mm am/pm");
+          return;
+        }
+      }
       range.setValue(strVal);
     }
   }
@@ -1161,17 +1210,63 @@ function sendMail(data) {
     : "Action Required: Fit Comments for Style " + styleName + " (Round " + round + ")");
   
   var photoHtml = "";
-  var photoUrl = data.samplePhotoUrl || data.samplePhoto || data.BI || "";
+  var inlineImages = {};
+  var hasInlinePhoto = false;
+  var photoUrl = String(data.samplePhotoUrl || data.samplePhoto || data.BI || "").trim();
+
+  // If raw base64 arrived directly in sendMail, upload it to Drive first so email + link have a permanent photo
+  if ((!photoUrl || photoUrl.indexOf("http") !== 0) && data.samplePhotoBase64 && String(data.samplePhotoBase64).indexOf("data:image") === 0) {
+    try {
+      var savedForMail = saveImageToDrive(String(data.samplePhotoBase64), styleName.replace(/[^a-zA-Z0-9_-]/g, "_") + "_R" + round + "_Mail.jpg");
+      if (savedForMail && savedForMail.directUrl) {
+        photoUrl = savedForMail.directUrl;
+        if (link && link.indexOf("samplePhoto=") === -1) {
+          link += (link.indexOf("?") > -1 ? "&" : "?") + "samplePhoto=" + encodeURIComponent(photoUrl);
+        }
+      }
+    } catch (mailUploadErr) {
+      Logger.log("sendMail base64 upload skipped: " + mailUploadErr.message);
+    }
+  }
+
   if (photoUrl && photoUrl.indexOf("http") === 0 && photoUrl.indexOf("ais-dev-") === -1 && photoUrl.indexOf("/uploads/") === -1) {
-    photoHtml = 
+    var imgSrc = photoUrl;
+    var viewHref = photoUrl;
+    var mailDriveMatch = photoUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || photoUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/) || photoUrl.match(/\/d\/([a-zA-Z0-9_-]+)/);
+    if (mailDriveMatch && mailDriveMatch[1]) {
+      var mailFileId = mailDriveMatch[1];
+      imgSrc = "https://lh3.googleusercontent.com/d/" + mailFileId;
+      viewHref = "https://drive.google.com/file/d/" + mailFileId + "/view";
+      try {
+        var driveFileObj = DriveApp.getFileById(mailFileId);
+        var driveBlob = driveFileObj.getBlob();
+        if (driveBlob) {
+          inlineImages.sampleGarmentImg = driveBlob;
+          imgSrc = "cid:sampleGarmentImg";
+          hasInlinePhoto = true;
+        }
+      } catch (cidErr) {
+        Logger.log("Inline CID fallback to URL: " + cidErr.message);
+      }
+    }
+
+    photoHtml =
       "<div style='text-align: center; margin: 20px 0; padding: 14px; background-color: #f8fafc; border-radius: 10px; border: 1px solid #e2e8f0;'>" +
         "<p style='margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #64748b; font-weight: bold;'>Garment Sample Reference Photo</p>" +
-        "<a href='" + escapeHtml(photoUrl) + "' target='_blank' style='display: inline-block;'>" +
-          "<img src='" + escapeHtml(photoUrl) + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0; object-fit: contain;' />" +
+        "<a href='" + escapeHtml(viewHref) + "' target='_blank' style='display: inline-block;'>" +
+          "<img src='" + escapeHtml(imgSrc) + "' alt='Garment Sample' style='max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0; object-fit: contain;' />" +
         "</a>" +
-        "<p style='margin: 8px 0 0; font-size: 11px; color: #4f46e5;'>Tap photo to view in full resolution</p>" +
+        "<p style='margin: 8px 0 0; font-size: 11px; color: #4f46e5;'><a href='" + escapeHtml(viewHref) + "' target='_blank' style='color: #4f46e5; text-decoration: underline;'>Tap here to open photo in full resolution</a></p>" +
       "</div>";
   }
+
+  var givenDateVal = String(data.givenDate || data.givenForFitDate || data.given_for_fit_date || "").trim();
+  var givenDateRow = givenDateVal
+    ? "<tr>" +
+        "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Sample Given Date</td>" +
+        "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + escapeHtml(givenDateVal) + "</td>" +
+      "</tr>"
+    : "";
 
   var instructionsRow = instructionsVal
     ? "<tr>" +
@@ -1202,6 +1297,7 @@ function sendMail(data) {
         "<td style='padding: 10px 14px; font-weight: 600; color: #475569; border-top: 1px solid #e2e8f0;'>Color</td>" +
         "<td style='padding: 10px 14px; color: #0f172a; border-top: 1px solid #e2e8f0;'>" + escapeHtml(colorVal) + "</td>" +
       "</tr>" +
+      givenDateRow +
       instructionsRow +
     "</table>";
 
@@ -1241,17 +1337,22 @@ function sendMail(data) {
     "</div>");
 
   try {
-    MailApp.sendEmail({
+    var mailOptions = {
       to: recipient,
       subject: subject,
       htmlBody: htmlBody,
       replyTo: data.senderEmail || undefined,
       name: (data.senderName || "SOIE Fit System")
-    });
+    };
+    if (hasInlinePhoto) {
+      mailOptions.inlineImages = inlineImages;
+    }
+    MailApp.sendEmail(mailOptions);
     return ContentService.createTextOutput(JSON.stringify({
       success: true,
       message: "Mail sent successfully",
       isReminder: isReminder,
+      samplePhotoUrl: photoUrl || "",
       version: SCRIPT_VERSION
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (mErr) {
@@ -1294,8 +1395,15 @@ function createAllSeriesTabs() {
   createStandardCategoryTabs();
 }
 
-// 2. Web App entry point: Serves Interactive Zoom Viewer on GET
+// 2. Web App entry point: Serves Interactive Zoom Viewer or JSON record lookup on GET
 function doGet(e) {
+  if (e && e.parameter && e.parameter.action === "getRecord") {
+    return handleGetRecordJson(e.parameter);
+  }
+  if (e && e.parameter && e.parameter.action === "getPhotos") {
+    return handleGetPhotosJson(e.parameter);
+  }
+
   if (e && e.parameter && (e.parameter.zoom || e.parameter.folder || e.parameter.fileId)) {
     return renderPhotoZoomViewer(e.parameter);
   }
@@ -1307,6 +1415,143 @@ function doGet(e) {
     message: "SOIE Fit Comments & Photo Zoom Webhook is Active!",
     timestamp: new Date().toISOString()
   })).setMimeType(ContentService.MimeType.JSON);
+}
+
+// Batch returns sample photo URLs (extracted from =IMAGE() formulas/notes) for all styles across tabs
+function handleGetPhotosJson(params) {
+  try {
+    var ss = (params.sheetId ? SpreadsheetApp.openById(params.sheetId) : SpreadsheetApp.getActiveSpreadsheet());
+    var sheets = ss.getSheets();
+    var photos = {};
+    var photoCols = [61, 63, 65, 67, 69]; // BI, BK, BM, BO, BQ (1-indexed)
+
+    for (var s = 0; s < sheets.length; s++) {
+      var sh = sheets[s];
+      var lastR = sh.getLastRow();
+      var maxC = sh.getMaxColumns();
+      if (lastR < 2 || maxC < 4) continue;
+      var styleVals = sh.getRange(2, 4, lastR - 1, 1).getDisplayValues();
+      var rowCount = lastR - 1;
+      for (var c = 0; c < photoCols.length; c++) {
+        var colIdx = photoCols[c];
+        if (maxC < colIdx) continue;
+        var range = sh.getRange(2, colIdx, rowCount, 1);
+        var formulas = range.getFormulas();
+        var notes = range.getNotes();
+        var disp = range.getDisplayValues();
+        for (var r = 0; r < rowCount; r++) {
+          var styleNo = String(styleVals[r][0] || "").trim().toLowerCase();
+          if (!styleNo || styleNo === "style no" || photos[styleNo]) continue;
+          var raw = String(formulas[r][0] || "") || String(notes[r][0] || "") || String(disp[r][0] || "");
+          if (!raw) continue;
+          var fId = extractFileId(raw);
+          if (fId) {
+            photos[styleNo] = "https://lh3.googleusercontent.com/d/" + fId;
+          } else {
+            var hUrl = extractHyperlinkUrl(raw);
+            if (hUrl && hUrl.indexOf("http") === 0) {
+              photos[styleNo] = hUrl;
+            }
+          }
+        }
+      }
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({
+      success: true,
+      version: SCRIPT_VERSION,
+      photos: photos
+    })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      success: false,
+      error: err.message
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+// Returns exact display values + Drive photo URLs for a given assignmentId or styleNo
+function handleGetRecordJson(params) {
+  try {
+    var ss = (params.sheetId ? SpreadsheetApp.openById(params.sheetId) : SpreadsheetApp.getActiveSpreadsheet());
+    var targetId = String(params.assignmentId || "").trim().toLowerCase();
+    var targetStyle = String(params.styleNo || "").trim().toLowerCase();
+    var targetModel = String(params.modelName || "").trim().toLowerCase();
+    var sheets = ss.getSheets();
+
+    var readPhotoFromCell = function(sheet, row, colIdx) {
+      try {
+        if (sheet.getMaxColumns() < colIdx) return "";
+        var cell = sheet.getRange(row, colIdx);
+        var formula = String(cell.getFormula() || "");
+        var note = String(cell.getNote() || "");
+        var val = String(cell.getDisplayValue() || "");
+        var fId = extractFileId(formula) || extractFileId(note) || extractFileId(val);
+        if (fId) return "https://lh3.googleusercontent.com/d/" + fId;
+        var hUrl = extractHyperlinkUrl(formula) || extractHyperlinkUrl(val);
+        if (hUrl && hUrl.indexOf("http") === 0) return hUrl;
+      } catch (_) {}
+      return "";
+    };
+
+    var buildRoundObj = function(vals, startIdx) {
+      var obj = {
+        color: vals[startIdx] || "",
+        given_for_fit_date: vals[startIdx + 1] || "",
+        received_date: vals[startIdx + 2] || "",
+        comments_received_date: vals[startIdx + 3] || "",
+        before_wash: vals[startIdx + 4] || "",
+        after_wash: vals[startIdx + 5] || "",
+        fabric_trims: vals[startIdx + 6] || "",
+        feedback: vals[startIdx + 7] || ""
+      };
+      if (!obj.color && !obj.given_for_fit_date && !obj.received_date && !obj.comments_received_date && !obj.before_wash && !obj.after_wash && !obj.fabric_trims && !obj.feedback) {
+        return null;
+      }
+      return obj;
+    };
+
+    for (var s = 0; s < sheets.length; s++) {
+      var sh = sheets[s];
+      var lastR = sh.getLastRow();
+      if (lastR < 2) continue;
+      var readCols = Math.min(Math.max(sh.getMaxColumns(), 50), 70);
+      var dispVals = sh.getRange(2, 1, lastR - 1, readCols).getDisplayValues();
+      for (var r = 0; r < dispVals.length; r++) {
+        var rowArr = dispVals[r];
+        var rowId = String(rowArr[49] || "").trim().toLowerCase();
+        var rowModel = String(rowArr[1] || "").trim().toLowerCase();
+        var rowStyle = String(rowArr[3] || "").trim().toLowerCase();
+        var matched = (targetId && rowId === targetId) || (!targetId && targetStyle && rowStyle === targetStyle && (!targetModel || rowModel === targetModel));
+        if (matched) {
+          var sheetRow = r + 2;
+          var samplePhoto = readPhotoFromCell(sh, sheetRow, 61) || readPhotoFromCell(sh, sheetRow, 63) || readPhotoFromCell(sh, sheetRow, 65) || readPhotoFromCell(sh, sheetRow, 67) || readPhotoFromCell(sh, sheetRow, 69);
+          return ContentService.createTextOutput(JSON.stringify({
+            success: true,
+            tab: sh.getName(),
+            assignmentId: rowArr[49] || "",
+            timestamp: rowArr[0] || "",
+            model_name: rowArr[1] || "",
+            type_of_sample: rowArr[2] || "",
+            style_number: rowArr[3] || "",
+            description: rowArr[4] || "",
+            size: rowArr[5] || "",
+            color: rowArr[6] || "",
+            given_for_fit_date: rowArr[7] || "",
+            sample_photo_url: samplePhoto,
+            round1: buildRoundObj(rowArr, 6),
+            round2: buildRoundObj(rowArr, 14),
+            round3: buildRoundObj(rowArr, 22),
+            round4: buildRoundObj(rowArr, 30),
+            round5: buildRoundObj(rowArr, 38)
+          })).setMimeType(ContentService.MimeType.JSON);
+        }
+      }
+    }
+    return ContentService.createTextOutput(JSON.stringify({ success: false, error: "Record not found" })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ success: false, error: err.message })).setMimeType(ContentService.MimeType.JSON);
+  }
 }
 
 // 3. In-Sheet Zoom Dialog

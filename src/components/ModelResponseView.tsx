@@ -11,7 +11,14 @@ import { Badge } from './ui/badge';
 import { Loader2, CheckCircle2, Info, Calendar as CalendarIcon, MessageSquare, Camera, Image as ImageIcon, ZoomIn, Trash2, UploadCloud, X, Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
-import { saveToGoogleSheets } from '../services/googleSheetsService';
+import {
+  saveToGoogleSheets,
+  getPublicAppBaseUrl,
+  formatToDDMMYYYY,
+  getActiveWebhookUrl,
+  getActiveSheetId,
+  buildModelFeedbackLink,
+} from '../services/googleSheetsService';
 import { getSeriesFromStyleNumber } from '../lib/series-utils';
 import { compressImage, uploadImageToStorage, extractPhotoUrl } from '../lib/image-utils';
 import headerBannerImg from '../assets/images/soie_blush_header_models_1796724413168.jpg';
@@ -196,6 +203,15 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           return;
         }
 
+        const urlParams = new URLSearchParams(window.location.search);
+        const urlStyleNo = (urlParams.get('styleNo') || '').trim();
+        const urlSampleType = (urlParams.get('sampleType') || '').trim();
+        const urlModelName = (urlParams.get('modelName') || '').trim();
+        const urlSize = (urlParams.get('size') || '').trim();
+        const urlColor = (urlParams.get('color') || '').trim();
+        const urlGivenDate = formatToDDMMYYYY(urlParams.get('givenDate') || '');
+        const urlDesc = (urlParams.get('desc') || '').trim();
+
         let subData: any = null;
         let assData: any = null;
 
@@ -336,62 +352,135 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           }
         }
 
-        // 3.5 Fallback: Query Google Sheets if assignment data is still missing
+        // 3.4 Apps Script getRecord endpoint (v4.3+): returns exact DD/MM/YYYY display values + Drive formula photo URLs
+        let sheetPhotoFromGetRecord = '';
+        if (!subData || !assData || !subData?.sample_photo_url || !assData?.given_for_fit_date) {
+          try {
+            const webhookUrl = getActiveWebhookUrl();
+            const activeSheetId = getActiveSheetId();
+            if (webhookUrl) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 3500);
+              const qUrl = `${webhookUrl}?action=getRecord&assignmentId=${encodeURIComponent(aId)}&styleNo=${encodeURIComponent(urlStyleNo || subData?.style_number || '')}&modelName=${encodeURIComponent(urlModelName || assData?.model_name || '')}&sheetId=${encodeURIComponent(activeSheetId)}`;
+              const recRes = await fetch(qUrl, { signal: controller.signal });
+              clearTimeout(timer);
+              if (recRes.ok) {
+                const rec = await recRes.json().catch(() => null);
+                if (rec && rec.success === true) {
+                  const activeRoundObj = rec[`round${round}`] || null;
+                  const resolvedRecDate = formatToDDMMYYYY(
+                    activeRoundObj?.given_for_fit_date || rec.given_for_fit_date || rec.timestamp || ''
+                  );
+                  if (rec.sample_photo_url) {
+                    sheetPhotoFromGetRecord = extractPhotoUrl(rec.sample_photo_url);
+                  }
+                  if (!subData) {
+                    subData = {
+                      id: sId,
+                      style_number: rec.style_number || urlStyleNo || 'Style Sample',
+                      type_of_sample: rec.type_of_sample || urlSampleType || 'Fit Comment',
+                      description: rec.description || urlDesc || '',
+                      series: rec.tab || '',
+                      sample_photo_url: sheetPhotoFromGetRecord || undefined,
+                    };
+                  } else if (!subData.sample_photo_url && sheetPhotoFromGetRecord) {
+                    subData.sample_photo_url = sheetPhotoFromGetRecord;
+                  }
+                  if (!assData) {
+                    assData = {
+                      id: aId,
+                      submission_id: sId,
+                      model_name: rec.model_name || urlModelName || 'Model',
+                      model_email: '',
+                      color: activeRoundObj?.color || rec.color || urlColor || '',
+                      size: rec.size || urlSize || '',
+                      given_for_fit_date: resolvedRecDate,
+                      sample_photo_url: sheetPhotoFromGetRecord || undefined,
+                      round1: rec.round1 || null,
+                      round2: rec.round2 || null,
+                      round3: rec.round3 || null,
+                      round4: rec.round4 || null,
+                      round5: rec.round5 || null,
+                    };
+                  } else {
+                    if (!assData.given_for_fit_date && resolvedRecDate) {
+                      assData.given_for_fit_date = resolvedRecDate;
+                    }
+                    if (!assData.color && (activeRoundObj?.color || rec.color)) {
+                      assData.color = activeRoundObj?.color || rec.color;
+                    }
+                  }
+                  if (sheetPhotoFromGetRecord) {
+                    setDesignerPhoto(sheetPhotoFromGetRecord);
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        // 3.5 Fallback: Query Google Sheets gviz if assignment/submission data is still missing
         if (!subData || !assData) {
           try {
             console.log("Checking Google Sheets as resilient fallback for assignment ID:", aId);
-            const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
-            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
+            const sheetId = getActiveSheetId();
+            const tabs = ['Active Wear', 'Active wear', 'Lounge Wear', 'LW', 'Sleep Wear', 'SW', 'General'];
+            const roundStartColMap: Record<string, number> = { '1': 6, '2': 14, '3': 22, '4': 30, '5': 38 };
+            const rStartIdx = roundStartColMap[String(round)] ?? 6;
+            const getCellStr = (cell: any): string => {
+              if (!cell) return '';
+              if (cell.f !== undefined && cell.f !== null && String(cell.f).trim() !== '') return String(cell.f).trim();
+              if (cell.v !== undefined && cell.v !== null) return String(cell.v).trim();
+              return '';
+            };
+
             for (const tab of tabs) {
               if (subData && assData) break;
               try {
                 const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
                 const text = await res.text();
+                if (!text.includes('google.visualization.Query.setResponse')) continue;
                 const json = JSON.parse(text.substring(47).slice(0, -2));
                 const rows = json.table?.rows || [];
                 for (const r of rows) {
-                  const cells = (r.c || []).map((cell: any) => cell ? String(cell.v) : '');
-                  // Column 49 (AX) holds assignmentId
-                  if (cells[49] === aId || cells.includes(aId)) {
-                    console.log("Found matching assignment in Google Sheet tab:", tab);
-                    let parsedDate = '';
-                    if (cells[7]) {
-                      if (cells[7].startsWith('Date(')) {
-                        const parts = cells[7].replace(/Date\(|\)/g, '').split(',');
-                        if (parts.length >= 3) {
-                          const y = parts[0].trim();
-                          const m = String(parseInt(parts[1].trim()) + 1).padStart(2, '0');
-                          const d = parts[2].trim().padStart(2, '0');
-                          parsedDate = `${d}/${m}/${y}`;
-                        }
-                      } else {
-                        parsedDate = cells[7];
+                  const rawCells = r.c || [];
+                  const cells = rawCells.map((cell: any) => getCellStr(cell));
+                  const rowIdMatch = cells[49] === aId || cells.includes(aId);
+                  const rowStyleMatch = urlStyleNo && cells[3] && cells[3].trim().toLowerCase() === urlStyleNo.toLowerCase() && (!urlModelName || (cells[1] || '').trim().toLowerCase() === urlModelName.toLowerCase());
+                  if (rowIdMatch || rowStyleMatch) {
+                    const activeColor = cells[rStartIdx] || cells[6] || urlColor || '';
+                    const activeGivenDate = formatToDDMMYYYY(
+                      cells[rStartIdx + 1] || cells[7] || cells[0] || urlGivenDate || ''
+                    );
+                    let sheetSamplePhoto = '';
+                    for (const cIdx of [60, 62, 64, 66, 68]) {
+                      const extracted = extractPhotoUrl(rawCells[cIdx]?.v) || extractPhotoUrl(rawCells[cIdx]?.f);
+                      if (extracted) {
+                        sheetSamplePhoto = extracted;
+                        if (extracted.includes('lh3.googleusercontent.com')) break;
                       }
                     }
-                    let sheetSamplePhoto = '';
-                    if (cells[60]) sheetSamplePhoto = extractPhotoUrl(cells[60]);
-                    if (!sheetSamplePhoto && cells[50]) sheetSamplePhoto = extractPhotoUrl(cells[50]);
 
                     if (!assData) {
                       assData = {
                         id: aId,
                         submission_id: sId,
-                        model_name: cells[1] || 'Model',
+                        model_name: cells[1] || urlModelName || 'Model',
                         model_email: '',
-                        color: cells[6] || '',
-                        size: cells[5] || '',
-                        given_for_fit_date: parsedDate,
-                        sample_photo_url: sheetSamplePhoto
+                        color: activeColor,
+                        size: cells[5] || urlSize || '',
+                        given_for_fit_date: activeGivenDate,
+                        sample_photo_url: sheetSamplePhoto,
                       };
                     }
                     if (!subData) {
                       subData = {
                         id: sId,
-                        style_number: cells[3] || 'Style Sample',
-                        type_of_sample: cells[2] || 'Fit Comment',
-                        description: cells[4] || '',
+                        style_number: cells[3] || urlStyleNo || 'Style Sample',
+                        type_of_sample: cells[2] || urlSampleType || 'Fit Comment',
+                        description: cells[4] || urlDesc || '',
                         series: tab,
-                        sample_photo_url: sheetSamplePhoto
+                        sample_photo_url: sheetSamplePhoto,
                       };
                     }
                     if (sheetSamplePhoto && !designerPhoto) {
@@ -407,28 +496,35 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           }
         }
 
-        // 4. Guaranteed Resilient Fallback - Construct valid objects from parameters so the link ALWAYS opens!
+        // 4. Guaranteed Resilient Fallback - Use URL query metadata FIRST so links NEVER show UUID stubs or blank dates!
         if (!subData && sId) {
-          console.log("Synthesizing resilient submission fallback for sId:", sId);
           subData = {
             id: sId,
-            style_number: 'Style ' + (sId.length > 8 ? sId.slice(0, 8) : sId),
-            type_of_sample: 'Fit Comment',
-            description: 'Model Fit Review'
+            style_number: urlStyleNo || 'Style ' + (sId.length > 8 ? sId.slice(0, 8) : sId),
+            type_of_sample: urlSampleType || 'Fit Comment',
+            description: urlDesc || '',
           };
+        } else if (subData) {
+          if ((!subData.style_number || subData.style_number === 'Style Sample') && urlStyleNo) subData.style_number = urlStyleNo;
+          if ((!subData.type_of_sample || subData.type_of_sample === 'Fit Comment') && urlSampleType) subData.type_of_sample = urlSampleType;
+          if (!subData.description && urlDesc) subData.description = urlDesc;
         }
 
         if (!assData && aId) {
-          console.log("Synthesizing resilient assignment fallback for aId:", aId);
           assData = {
             id: aId,
             submission_id: sId,
-            model_name: 'Model Feedback',
+            model_name: urlModelName || 'Model Feedback',
             model_email: '',
-            color: '',
-            size: '',
-            given_for_fit_date: new Date().toLocaleDateString('en-GB')
+            color: urlColor || '',
+            size: urlSize || '',
+            given_for_fit_date: urlGivenDate || formatToDDMMYYYY(new Date()),
           };
+        } else if (assData) {
+          if ((!assData.model_name || assData.model_name === 'Model') && urlModelName) assData.model_name = urlModelName;
+          if (!assData.size && urlSize) assData.size = urlSize;
+          if (!assData.color && urlColor) assData.color = urlColor;
+          if (!assData.given_for_fit_date && urlGivenDate) assData.given_for_fit_date = urlGivenDate;
         }
         
         // Helper to detect ephemeral or dead cloud-run dev server URLs
@@ -621,13 +717,16 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
     }
     
     if (resolvedFitDate) {
-      setGivenForFitDate(resolvedFitDate);
+      setGivenForFitDate(formatToDDMMYYYY(resolvedFitDate) || resolvedFitDate);
     } else {
-      // If we still can't resolve it, fall back to assignment root level or submission dates
-      const fallbackDate = assignmentData.given_for_fit_date || 
-                           assignmentData.givenForFitDate || 
-                           (submissionData?.created_at ? new Date(submissionData.created_at).toLocaleDateString('en-GB') : '') ||
-                           (submissionData?.updatedAt ? new Date(submissionData.updatedAt.seconds * 1000).toLocaleDateString('en-GB') : '');
+      const urlGiven = formatToDDMMYYYY(new URLSearchParams(window.location.search).get('givenDate') || '');
+      const fallbackDate = formatToDDMMYYYY(
+        assignmentData.given_for_fit_date ||
+          assignmentData.givenForFitDate ||
+          urlGiven ||
+          submissionData?.created_at ||
+          (submissionData?.updatedAt?.seconds ? new Date(submissionData.updatedAt.seconds * 1000) : '')
+      );
       setGivenForFitDate(fallbackDate);
     }
 
@@ -785,21 +884,7 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
       const userName = assignmentData.model_name || assignmentData.modelName || userEmail;
       const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID;
       
-      // Determine absolute preference for VITE_APP_URL
-      let appBaseUrl = window.location.origin;
-      const envAppUrl = import.meta.env.VITE_APP_URL;
-      
-      console.log("ModelView: DEBUG - VITE_APP_URL:", envAppUrl);
-      
-      if (envAppUrl && envAppUrl !== 'undefined' && envAppUrl.length > 5) {
-        console.log("ModelView: Using VITE_APP_URL priority:", envAppUrl);
-        appBaseUrl = envAppUrl;
-      }
-      
-      if (appBaseUrl.endsWith('/')) {
-        appBaseUrl = appBaseUrl.slice(0, -1);
-      }
-      
+      const appBaseUrl = getPublicAppBaseUrl();
       const modelFeedbackBaseUrl = appBaseUrl;
       console.log("ModelView: Final base URL for links:", modelFeedbackBaseUrl);
       
@@ -967,23 +1052,21 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
     try {
       const nextRound = parseInt(round) + 1;
       
-      // Determine base URL
-      let appBaseUrl = window.location.origin;
-      const envAppUrl = import.meta.env.VITE_APP_URL;
-      
-      // Use env URL if set (priority)
-      if (envAppUrl && envAppUrl !== 'undefined' && envAppUrl.length > 5) {
-        console.log("ModelView: Using VITE_APP_URL for email:", envAppUrl);
-        appBaseUrl = envAppUrl;
-      }
-
-      if (appBaseUrl.endsWith('/')) {
-        appBaseUrl = appBaseUrl.slice(0, -1);
-      }
-      
-      const modelFeedbackBaseUrl = appBaseUrl;
-      console.log("ModelView: Mail generation base URL:", modelFeedbackBaseUrl);
-      const nextRoundLink = `${modelFeedbackBaseUrl}/?submissionId=${submissionId}&assignmentId=${assignmentId}&round=${nextRound}`;
+      const nextRoundLink = buildModelFeedbackLink(
+        submissionId,
+        assignmentId,
+        String(nextRound),
+        designerPhoto || submissionData.sample_photo_url,
+        {
+          styleNo: submissionData.style_number || submissionData.styleNo,
+          sampleType: submissionData.type_of_sample || submissionData.sampleType,
+          modelName: assignmentData.model_name || assignmentData.modelName,
+          size: assignmentData.size,
+          color: color || assignmentData.color,
+          givenDate: givenForFitDate,
+          desc: submissionData.description,
+        }
+      );
       
       const mailPayload = {
         type: 'SEND_MAIL',
@@ -1037,12 +1120,15 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
     );
   }
 
-  const dateSentFormatted = givenForFitDate || 
-    assignmentData?.given_for_fit_date || 
-    assignmentData?.givenForFitDate || 
-    (submissionData?.created_at ? new Date(submissionData.created_at).toLocaleDateString('en-GB') : '') ||
-    (submissionData?.updatedAt ? new Date(submissionData.updatedAt.seconds * 1000).toLocaleDateString('en-GB') : '') ||
-    '-';
+  const dateSentFormatted =
+    formatToDDMMYYYY(
+      givenForFitDate ||
+        assignmentData?.given_for_fit_date ||
+        assignmentData?.givenForFitDate ||
+        new URLSearchParams(window.location.search).get('givenDate') ||
+        submissionData?.created_at ||
+        (submissionData?.updatedAt?.seconds ? new Date(submissionData.updatedAt.seconds * 1000) : '')
+    ) || '-';
 
   if (loading) {
     return (
@@ -1298,10 +1384,17 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
                 </div>
               )}
               <div className="space-y-2">
-                <Label className="flex items-center gap-2 text-slate-700 font-bold">
-                  <CalendarIcon className="w-4 h-4 text-primary" />
-                  Sample Received Date *
-                </Label>
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="flex items-center gap-2 text-slate-700 font-bold">
+                    <CalendarIcon className="w-4 h-4 text-primary" />
+                    Sample Received Date *
+                  </Label>
+                  {receivedDate && (
+                    <span className="text-[11px] font-mono font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded">
+                      {yyyymmddToDdmmyyyy(receivedDate)}
+                    </span>
+                  )}
+                </div>
                 <Input 
                   type="date"
                   value={receivedDate}
@@ -1309,15 +1402,16 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
                   className="border-primary/20 focus:border-primary font-medium"
                   required
                 />
+                <p className="text-[11px] text-slate-400">Format: DD/MM/YYYY{receivedDate ? ` (${yyyymmddToDdmmyyyy(receivedDate)})` : ''}</p>
               </div>
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <Label className="flex items-center gap-2 text-slate-700 font-bold">
                     <MessageSquare className="w-4 h-4 text-primary" />
                     Comment Date *
                   </Label>
-                  <span className="text-[10px] text-indigo-600 font-semibold bg-indigo-50 px-2 py-0.5 rounded-full">
-                    Auto-set to Today
+                  <span className="text-[11px] font-mono font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                    {commentsReceivedDate ? yyyymmddToDdmmyyyy(commentsReceivedDate) : 'DD/MM/YYYY'}
                   </span>
                 </div>
                 <Input 
@@ -1327,7 +1421,7 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
                   className="border-primary/20 focus:border-primary font-medium bg-white"
                   required
                 />
-                <p className="text-[11px] text-slate-400">Defaults to today's date. You can change this if needed.</p>
+                <p className="text-[11px] text-slate-400">Format: DD/MM/YYYY · Auto-set to today.</p>
               </div>
             </div>
 

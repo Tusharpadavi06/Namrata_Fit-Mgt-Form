@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { getActiveWebhookUrl } from '../services/googleSheetsService';
 
 export interface CompressedImage {
   dataUrl: string;
@@ -163,8 +164,7 @@ export async function uploadImageToStorage(
 
   // 1. Priority 1: Google Drive via Google Apps Script proxy /api/google-sheets
   try {
-    const webhookUrl = localStorage.getItem("custom_sheets_webhook_url") || 
-                       import.meta.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL || "";
+    const webhookUrl = getActiveWebhookUrl();
 
     if (webhookUrl && webhookUrl.startsWith("http")) {
       const proxyRes = await fetch("/api/google-sheets", {
@@ -196,8 +196,7 @@ export async function uploadImageToStorage(
 
   // 2. Direct Webhook attempt if proxy failed
   try {
-    const webhookUrl = localStorage.getItem("custom_sheets_webhook_url") || 
-                       import.meta.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL || "";
+    const webhookUrl = getActiveWebhookUrl();
     if (webhookUrl && webhookUrl.startsWith("http")) {
       const gRes = await fetch(webhookUrl, {
         method: "POST",

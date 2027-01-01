@@ -63,7 +63,7 @@ export function GoogleSheetsModal({
     instructions?: string[];
   } | null>(null);
 
-  const LATEST_SCRIPT_VERSION = "v4.1-sheet-delete";
+  const LATEST_SCRIPT_VERSION = "v4.4-photos-batch";
 
   const [copiedScript, setCopiedScript] = useState(false);
   const [activeTab, setActiveTab] = useState<"status" | "config" | "code">("status");
@@ -250,10 +250,10 @@ export function GoogleSheetsModal({
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                   <div>
                     <h4 className="font-bold text-sm text-emerald-900">
-                      Connection Active &amp; Latest Script Verified (v4.1)
+                      Connection Active &amp; Latest Script Verified (v4.4)
                     </h4>
                     <p className="text-xs text-emerald-700 mt-0.5">
-                      Google Apps Script Web App is up to date — clean round emails, amber Reminder emails (R1–R5), row deletion, and Google Sheet sync are active.
+                      Google Apps Script Web App is up to date — DD/MM/YYYY dates, History photo gallery sync, live record lookup, inline photo emails, Reminder emails (R1–R5), and row deletion are active.
                     </p>
                   </div>
                 </div>
