@@ -17,6 +17,7 @@ import {
   formatToDDMMYYYY,
   getActiveWebhookUrl,
   getActiveSheetId,
+  getSheetTabNames,
   buildModelFeedbackLink,
 } from '../services/googleSheetsService';
 import { getSeriesFromStyleNumber } from '../lib/series-utils';
@@ -179,26 +180,31 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
   };
 
   useEffect(() => {
+    let cancelled = false;
+
+    const fetchWithTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), ms)),
+      ]);
+
+    const isEphemeralUrl = (u: string) =>
+      !u || u.includes('ais-dev-') || u.includes('localhost') || u.includes('/uploads/samples_');
+
     const fetchData = async () => {
       if (!submissionId || !assignmentId) {
         setLoading(false);
         return;
       }
-      
+
       try {
-        const sId = (submissionId || "").trim();
-        let aId = (assignmentId || "").trim();
-        
-        // Sanitize aId - handle prefixes from old links and potential malformed characters
+        const sId = (submissionId || '').trim();
+        let aId = (assignmentId || '').trim();
         if (aId.startsWith('new-')) aId = aId.substring(4);
-        
-        // Remove double hyphens if present (legacy bug fix)
         aId = aId.replace(/--/g, '-');
-        
-        console.log("Fetching matching data for Style:", sId, "Assignment:", aId, "Round:", round);
-        
+
         if (!sId || !aId) {
-          setError("Malformed link. Submission or Assignment ID missing.");
+          setError('Malformed link. Submission or Assignment ID missing.');
           setLoading(false);
           return;
         }
@@ -211,220 +217,193 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
         const urlColor = (urlParams.get('color') || '').trim();
         const urlGivenDate = formatToDDMMYYYY(urlParams.get('givenDate') || '');
         const urlDesc = (urlParams.get('desc') || '').trim();
+        const rawUrlPhoto = urlParams.get('samplePhoto') || '';
+        const urlPhoto = rawUrlPhoto ? extractPhotoUrl(rawUrlPhoto) : '';
+        const hasInstantUrlPhoto = Boolean(urlPhoto && !isEphemeralUrl(urlPhoto));
 
-        let subData: any = null;
-        let assData: any = null;
+        // 0. Instant Frame-1 render when the email link already carries metadata (NO waiting spinner!)
+        if (urlStyleNo || urlModelName) {
+          setSubmissionData({
+            id: sId,
+            style_number: urlStyleNo || 'Style Sample',
+            type_of_sample: urlSampleType || 'Fit Comment',
+            description: urlDesc || '',
+            sample_photo_url: hasInstantUrlPhoto ? urlPhoto : undefined,
+          });
+          setAssignmentData({
+            id: aId,
+            submission_id: sId,
+            model_name: urlModelName || 'Model',
+            model_email: '',
+            color: urlColor || '',
+            size: urlSize || '',
+            given_for_fit_date: urlGivenDate || '',
+          });
+          if (hasInstantUrlPhoto) setDesignerPhoto(urlPhoto);
+          if (urlColor) setColor((prev) => prev || urlColor);
+          if (urlGivenDate) setGivenForFitDate((prev) => prev || ddmmyyyyToYyyymmdd(urlGivenDate));
+          setLoading(false);
+        }
 
-      // 1. Try Firestore FIRST (With 3-second timeout so offline errors don't hang)
-      let firestoreFailed = false;
-      try {
-        console.log("Attempting Firestore fetch for:", sId, aId);
-        const subRef = doc(db, 'submissions', sId);
-        const assRef = doc(db, 'assignments', aId);
-        
-        const fetchWithTimeout = (promise: Promise<any>, ms: number = 3000) => 
-          Promise.race([
-            promise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), ms))
-          ]);
+        // 1. Check local cache synchronously for instant hits on returning devices
+        let cachedSub: any = null;
+        let cachedAss: any = null;
+        try {
+          const rawHist = localStorage.getItem('history_cache');
+          if (rawHist) {
+            const hist = JSON.parse(rawHist);
+            if (Array.isArray(hist)) {
+              for (const item of hist) {
+                if (item.id === sId || (item.assignments && item.assignments.some((a: any) => a.id === aId))) {
+                  if (!cachedSub) {
+                    cachedSub = {
+                      id: item.id || sId,
+                      style_number: item.style_number || item.styleNo || '',
+                      type_of_sample: item.type_of_sample || item.sampleType || '',
+                      description: item.description || '',
+                      series: item.series || '',
+                      sample_photo_url: item.sample_photo_url || undefined,
+                    };
+                  }
+                  if (!cachedAss && item.assignments) {
+                    cachedAss = item.assignments.find((a: any) => a.id === aId) || null;
+                  }
+                }
+              }
+            }
+          }
+        } catch (_) {}
 
-        const [subDoc, assDoc] = await Promise.all([
-          fetchWithTimeout(getDoc(subRef)).catch(e => { console.warn("Firestore Sub error:", e.message || e); firestoreFailed = true; return null; }),
-          fetchWithTimeout(getDoc(assRef)).catch(e => { console.warn("Firestore Ass error:", e); firestoreFailed = true; return null; })
+        if (cachedSub && cachedAss && !cancelled) {
+          const cachedPhoto = extractPhotoUrl(cachedSub.sample_photo_url || '');
+          setSubmissionData((prev: any) => ({ ...(prev || {}), ...cachedSub }));
+          setAssignmentData((prev: any) => ({ ...(prev || {}), ...cachedAss }));
+          if (cachedPhoto && !isEphemeralUrl(cachedPhoto)) setDesignerPhoto(cachedPhoto);
+          setLoading(false);
+        }
+
+        // 2. Fetch Supabase, Firestore, and Apps Script getRecord IN PARALLEL (no slow waterfall!)
+        const activeSheetId = getActiveSheetId();
+        const webhookUrl = getActiveWebhookUrl();
+
+        const supaSubPromise = Promise.resolve(
+          supabase.from('submissions').select('*').eq('id', sId).maybeSingle()
+        ).then((r) => r.data || null, () => null);
+
+        const supaAssPromise =
+          aId.length >= 20
+            ? Promise.resolve(
+                supabase.from('assignments').select('*').eq('id', aId).maybeSingle()
+              ).then((r) => r.data || null, () => null)
+            : Promise.resolve(null);
+
+        const firePromise = Promise.all([
+          fetchWithTimeout(getDoc(doc(db, 'submissions', sId)), 2000).catch(() => null),
+          fetchWithTimeout(getDoc(doc(db, 'assignments', aId)), 2000).catch(() => null),
+        ]).then(([sDoc, aDoc]) => ({
+          sub: sDoc && sDoc.exists() ? { id: sDoc.id, ...sDoc.data() } : null,
+          ass: aDoc && aDoc.exists() ? { id: aDoc.id, ...aDoc.data() } : null,
+        }));
+
+        const appsScriptPromise = webhookUrl
+          ? fetchWithTimeout(
+              fetch(
+                `${webhookUrl}?action=getRecord&assignmentId=${encodeURIComponent(aId)}&styleNo=${encodeURIComponent(urlStyleNo || cachedSub?.style_number || '')}&modelName=${encodeURIComponent(urlModelName || cachedAss?.model_name || '')}&sheetId=${encodeURIComponent(activeSheetId)}`
+              ).then((r) => (r.ok ? r.json().catch(() => null) : null)),
+              3000
+            ).catch(() => null)
+          : Promise.resolve(null);
+
+        const [supaSubRes, supaAssRes, fireRes, recRes] = await Promise.allSettled([
+          supaSubPromise,
+          supaAssPromise,
+          firePromise,
+          appsScriptPromise,
         ]);
-        
-        if (subDoc && subDoc.exists()) {
-          const d = subDoc.data();
-          subData = { id: subDoc.id, ...d };
-          console.log("Firestore submission found");
-        }
-        
-        if (assDoc && assDoc.exists()) {
-          const d = assDoc.data();
-          assData = { id: assDoc.id, ...d };
-          console.log("Firestore assignment found");
-        }
-      } catch (fe: any) {
-        console.warn("Firestore fetch issue (handled):", fe.message);
-        firestoreFailed = true;
-      }
 
-        // 2. Try Supabase if Firestore missed something or failed
-        if (!subData || !assData || firestoreFailed) {
-          try {
-            console.log("Checking Supabase for IDs:", sId, aId);
-            if (!subData) {
-              const { data: sList } = await supabase
-                .from('submissions')
-                .select('*')
-                .eq('id', sId)
-                .maybeSingle();
-              
-              if (sList) {
-                subData = sList;
-                console.log("Supabase submission found");
-              }
-            }
+        if (cancelled) return;
 
-            if (!assData && aId) {
-              // Priority 1: Fetch by Assignment ID
-              console.log("Fetching assignment by ID:", aId);
-              try {
-                if (aId.length >= 20) {
-                  const { data: aList } = await supabase
-                    .from('assignments')
-                    .select('*')
-                    .eq('id', aId);
+        let subData: any =
+          (supaSubRes.status === 'fulfilled' && supaSubRes.value) ||
+          (fireRes.status === 'fulfilled' && fireRes.value.sub) ||
+          cachedSub ||
+          null;
 
-                  if (aList && aList.length > 0) {
-                    assData = aList[0];
-                    console.log("Supabase assignment found by exact ID");
-                  }
-                }
-              } catch (e: any) {
-                console.warn("Supabase assignment ID query failed:", e.message);
-              }
+        let assData: any =
+          (supaAssRes.status === 'fulfilled' && supaAssRes.value) ||
+          (fireRes.status === 'fulfilled' && fireRes.value.ass) ||
+          cachedAss ||
+          null;
 
-              // Priority 2: Fallback - Fetch by submission_id if we have it
-              if (!assData && sId) {
-                 console.log("Fallback: searching for assignment by submission_id:", sId);
-                 try {
-                   const { data: fallbackList } = await supabase
-                     .from('assignments')
-                     .select('*')
-                     .eq('submission_id', sId)
-                     .limit(50);
-                   
-                   if (fallbackList && fallbackList.length > 0) {
-                     const cleanAId = aId.toLowerCase();
-                     assData = fallbackList.find(a => 
-                        a.id === aId || 
-                        (a.model_email && cleanAId.includes(a.model_email.toLowerCase().split('@')[0])) ||
-                        (a.model_name && cleanAId.includes(a.model_name.toLowerCase().replace(/\s/g, '')))
-                     );
-                     
-                     if (!assData && fallbackList.length === 1) {
-                       assData = fallbackList[0];
-                     }
-                     
-                     if (assData) console.log("Supabase assignment found via submission fallback match");
-                   }
-                 } catch (fe: any) {
-                    console.warn("Supabase fallback exception:", fe.message);
-                 }
-              }
-            }
-          } catch (se: any) {
-            console.warn("Supabase fetch exception (handled):", se.message);
-          }
-        }
-
-        // 3. Check LocalStorage cache fallback if missing
-        if (!subData || !assData) {
-          try {
-            const rawHist = localStorage.getItem('history_cache');
-            if (rawHist) {
-              const hist = JSON.parse(rawHist);
-              if (Array.isArray(hist)) {
-                for (const item of hist) {
-                  if (item.id === sId || (item.assignments && item.assignments.some((a: any) => a.id === aId))) {
-                    if (!subData) {
-                      subData = {
-                        id: item.id || sId,
-                        style_number: item.style_number || item.styleNo || 'Style Sample',
-                        type_of_sample: item.type_of_sample || item.sampleType || 'Fit Comment',
-                        description: item.description || '',
-                        series: item.series || ''
-                      };
-                    }
-                    if (!assData && item.assignments) {
-                      const matchedAss = item.assignments.find((a: any) => a.id === aId);
-                      if (matchedAss) {
-                        assData = matchedAss;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          } catch (lErr) {
-            console.warn("LocalStorage cache search exception:", lErr);
-          }
-        }
-
-        // 3.4 Apps Script getRecord endpoint (v4.3+): returns exact DD/MM/YYYY display values + Drive formula photo URLs
+        const rec = recRes.status === 'fulfilled' ? recRes.value : null;
         let sheetPhotoFromGetRecord = '';
-        if (!subData || !assData || !subData?.sample_photo_url || !assData?.given_for_fit_date) {
+        if (rec && rec.success === true) {
+          const activeRoundObj = rec[`round${round}`] || null;
+          const resolvedRecDate = formatToDDMMYYYY(
+            activeRoundObj?.given_for_fit_date || rec.given_for_fit_date || rec.timestamp || ''
+          );
+          if (rec.sample_photo_url) {
+            sheetPhotoFromGetRecord = extractPhotoUrl(rec.sample_photo_url);
+          }
+          if (!subData) {
+            subData = {
+              id: sId,
+              style_number: rec.style_number || urlStyleNo || 'Style Sample',
+              type_of_sample: rec.type_of_sample || urlSampleType || 'Fit Comment',
+              description: rec.description || urlDesc || '',
+              series: rec.tab || '',
+              sample_photo_url: sheetPhotoFromGetRecord || undefined,
+            };
+          } else if (!subData.sample_photo_url && sheetPhotoFromGetRecord) {
+            subData.sample_photo_url = sheetPhotoFromGetRecord;
+          }
+          if (!assData) {
+            assData = {
+              id: aId,
+              submission_id: sId,
+              model_name: rec.model_name || urlModelName || 'Model',
+              model_email: '',
+              color: activeRoundObj?.color || rec.color || urlColor || '',
+              size: rec.size || urlSize || '',
+              given_for_fit_date: resolvedRecDate,
+              sample_photo_url: sheetPhotoFromGetRecord || undefined,
+              round1: rec.round1 || null,
+              round2: rec.round2 || null,
+              round3: rec.round3 || null,
+              round4: rec.round4 || null,
+              round5: rec.round5 || null,
+            };
+          } else {
+            if (!assData.given_for_fit_date && resolvedRecDate) assData.given_for_fit_date = resolvedRecDate;
+            if (!assData.color && (activeRoundObj?.color || rec.color)) assData.color = activeRoundObj?.color || rec.color;
+          }
+        }
+
+        // 2.5 Quick fallback lookup by submission_id ONLY if assignment still missing
+        if (!assData && sId) {
           try {
-            const webhookUrl = getActiveWebhookUrl();
-            const activeSheetId = getActiveSheetId();
-            if (webhookUrl) {
-              const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 3500);
-              const qUrl = `${webhookUrl}?action=getRecord&assignmentId=${encodeURIComponent(aId)}&styleNo=${encodeURIComponent(urlStyleNo || subData?.style_number || '')}&modelName=${encodeURIComponent(urlModelName || assData?.model_name || '')}&sheetId=${encodeURIComponent(activeSheetId)}`;
-              const recRes = await fetch(qUrl, { signal: controller.signal });
-              clearTimeout(timer);
-              if (recRes.ok) {
-                const rec = await recRes.json().catch(() => null);
-                if (rec && rec.success === true) {
-                  const activeRoundObj = rec[`round${round}`] || null;
-                  const resolvedRecDate = formatToDDMMYYYY(
-                    activeRoundObj?.given_for_fit_date || rec.given_for_fit_date || rec.timestamp || ''
-                  );
-                  if (rec.sample_photo_url) {
-                    sheetPhotoFromGetRecord = extractPhotoUrl(rec.sample_photo_url);
-                  }
-                  if (!subData) {
-                    subData = {
-                      id: sId,
-                      style_number: rec.style_number || urlStyleNo || 'Style Sample',
-                      type_of_sample: rec.type_of_sample || urlSampleType || 'Fit Comment',
-                      description: rec.description || urlDesc || '',
-                      series: rec.tab || '',
-                      sample_photo_url: sheetPhotoFromGetRecord || undefined,
-                    };
-                  } else if (!subData.sample_photo_url && sheetPhotoFromGetRecord) {
-                    subData.sample_photo_url = sheetPhotoFromGetRecord;
-                  }
-                  if (!assData) {
-                    assData = {
-                      id: aId,
-                      submission_id: sId,
-                      model_name: rec.model_name || urlModelName || 'Model',
-                      model_email: '',
-                      color: activeRoundObj?.color || rec.color || urlColor || '',
-                      size: rec.size || urlSize || '',
-                      given_for_fit_date: resolvedRecDate,
-                      sample_photo_url: sheetPhotoFromGetRecord || undefined,
-                      round1: rec.round1 || null,
-                      round2: rec.round2 || null,
-                      round3: rec.round3 || null,
-                      round4: rec.round4 || null,
-                      round5: rec.round5 || null,
-                    };
-                  } else {
-                    if (!assData.given_for_fit_date && resolvedRecDate) {
-                      assData.given_for_fit_date = resolvedRecDate;
-                    }
-                    if (!assData.color && (activeRoundObj?.color || rec.color)) {
-                      assData.color = activeRoundObj?.color || rec.color;
-                    }
-                  }
-                  if (sheetPhotoFromGetRecord) {
-                    setDesignerPhoto(sheetPhotoFromGetRecord);
-                  }
-                }
-              }
+            const { data: fallbackList } = await supabase
+              .from('assignments')
+              .select('*')
+              .eq('submission_id', sId)
+              .limit(50);
+            if (Array.isArray(fallbackList) && fallbackList.length > 0) {
+              const cleanAId = aId.toLowerCase();
+              assData =
+                fallbackList.find(
+                  (a) =>
+                    a.id === aId ||
+                    (a.model_email && cleanAId.includes(a.model_email.toLowerCase().split('@')[0])) ||
+                    (a.model_name && cleanAId.includes(a.model_name.toLowerCase().replace(/\s/g, '')))
+                ) || (fallbackList.length === 1 ? fallbackList[0] : null);
             }
           } catch (_) {}
         }
 
-        // 3.5 Fallback: Query Google Sheets gviz if assignment/submission data is still missing
+        // 3. Only hit Google Sheet gviz (in PARALLEL across real tabs!) if core record is still missing
         if (!subData || !assData) {
           try {
-            console.log("Checking Google Sheets as resilient fallback for assignment ID:", aId);
-            const sheetId = getActiveSheetId();
-            const tabs = ['Active Wear', 'Active wear', 'Lounge Wear', 'LW', 'Sleep Wear', 'SW', 'General'];
+            const tabs = await getSheetTabNames(activeSheetId);
             const roundStartColMap: Record<string, number> = { '1': 6, '2': 14, '3': 22, '4': 30, '5': 38 };
             const rStartIdx = roundStartColMap[String(round)] ?? 6;
             const getCellStr = (cell: any): string => {
@@ -434,69 +413,79 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
               return '';
             };
 
-            for (const tab of tabs) {
-              if (subData && assData) break;
-              try {
-                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
-                const text = await res.text();
-                if (!text.includes('google.visualization.Query.setResponse')) continue;
-                const json = JSON.parse(text.substring(47).slice(0, -2));
-                const rows = json.table?.rows || [];
-                for (const r of rows) {
-                  const rawCells = r.c || [];
-                  const cells = rawCells.map((cell: any) => getCellStr(cell));
-                  const rowIdMatch = cells[49] === aId || cells.includes(aId);
-                  const rowStyleMatch = urlStyleNo && cells[3] && cells[3].trim().toLowerCase() === urlStyleNo.toLowerCase() && (!urlModelName || (cells[1] || '').trim().toLowerCase() === urlModelName.toLowerCase());
-                  if (rowIdMatch || rowStyleMatch) {
-                    const activeColor = cells[rStartIdx] || cells[6] || urlColor || '';
-                    const activeGivenDate = formatToDDMMYYYY(
-                      cells[rStartIdx + 1] || cells[7] || cells[0] || urlGivenDate || ''
-                    );
-                    let sheetSamplePhoto = '';
-                    for (const cIdx of [60, 62, 64, 66, 68]) {
-                      const extracted = extractPhotoUrl(rawCells[cIdx]?.v) || extractPhotoUrl(rawCells[cIdx]?.f);
-                      if (extracted) {
-                        sheetSamplePhoto = extracted;
-                        if (extracted.includes('lh3.googleusercontent.com')) break;
-                      }
-                    }
-
-                    if (!assData) {
-                      assData = {
-                        id: aId,
-                        submission_id: sId,
-                        model_name: cells[1] || urlModelName || 'Model',
-                        model_email: '',
-                        color: activeColor,
-                        size: cells[5] || urlSize || '',
-                        given_for_fit_date: activeGivenDate,
-                        sample_photo_url: sheetSamplePhoto,
-                      };
-                    }
-                    if (!subData) {
-                      subData = {
-                        id: sId,
-                        style_number: cells[3] || urlStyleNo || 'Style Sample',
-                        type_of_sample: cells[2] || urlSampleType || 'Fit Comment',
-                        description: cells[4] || urlDesc || '',
-                        series: tab,
-                        sample_photo_url: sheetSamplePhoto,
-                      };
-                    }
-                    if (sheetSamplePhoto && !designerPhoto) {
-                      setDesignerPhoto(sheetSamplePhoto);
-                    }
-                    break;
-                  }
+            const tabResults = await Promise.all(
+              tabs.map(async (tab) => {
+                try {
+                  const res = await fetchWithTimeout(
+                    fetch(`https://docs.google.com/spreadsheets/d/${activeSheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`),
+                    3000
+                  );
+                  const text = await res.text();
+                  if (!text.includes('google.visualization.Query.setResponse')) return null;
+                  const json = JSON.parse(text.substring(47).slice(0, -2));
+                  return { tab, rows: json.table?.rows || [] };
+                } catch {
+                  return null;
                 }
-              } catch (_) {}
+              })
+            );
+
+            for (const tr of tabResults) {
+              if (!tr || (subData && assData)) continue;
+              for (const r of tr.rows) {
+                const rawCells = r.c || [];
+                const cells = rawCells.map((cell: any) => getCellStr(cell));
+                const rowIdMatch = cells[49] === aId || cells.includes(aId);
+                const rowStyleMatch =
+                  urlStyleNo &&
+                  cells[3] &&
+                  cells[3].trim().toLowerCase() === urlStyleNo.toLowerCase() &&
+                  (!urlModelName || (cells[1] || '').trim().toLowerCase() === urlModelName.toLowerCase());
+                if (rowIdMatch || rowStyleMatch) {
+                  const activeColor = cells[rStartIdx] || cells[6] || urlColor || '';
+                  const activeGivenDate = formatToDDMMYYYY(
+                    cells[rStartIdx + 1] || cells[7] || cells[0] || urlGivenDate || ''
+                  );
+                  let sheetSamplePhoto = '';
+                  for (const cIdx of [60, 62, 64, 66, 68]) {
+                    const extracted = extractPhotoUrl(rawCells[cIdx]?.v) || extractPhotoUrl(rawCells[cIdx]?.f);
+                    if (extracted) {
+                      sheetSamplePhoto = extracted;
+                      if (extracted.includes('lh3.googleusercontent.com')) break;
+                    }
+                  }
+                  if (!assData) {
+                    assData = {
+                      id: aId,
+                      submission_id: sId,
+                      model_name: cells[1] || urlModelName || 'Model',
+                      model_email: '',
+                      color: activeColor,
+                      size: cells[5] || urlSize || '',
+                      given_for_fit_date: activeGivenDate,
+                      sample_photo_url: sheetSamplePhoto,
+                    };
+                  }
+                  if (!subData) {
+                    subData = {
+                      id: sId,
+                      style_number: cells[3] || urlStyleNo || 'Style Sample',
+                      type_of_sample: cells[2] || urlSampleType || 'Fit Comment',
+                      description: cells[4] || urlDesc || '',
+                      series: tr.tab,
+                      sample_photo_url: sheetSamplePhoto,
+                    };
+                  }
+                  break;
+                }
+              }
             }
-          } catch (sheetErr) {
-            console.warn("Google Sheets fallback search failed:", sheetErr);
-          }
+          } catch (_) {}
         }
 
-        // 4. Guaranteed Resilient Fallback - Use URL query metadata FIRST so links NEVER show UUID stubs or blank dates!
+        if (cancelled) return;
+
+        // 4. Merge URL metadata cleanly so links NEVER show UUID stubs or blank dates
         if (!subData && sId) {
           subData = {
             id: sId,
@@ -526,108 +515,32 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           if (!assData.color && urlColor) assData.color = urlColor;
           if (!assData.given_for_fit_date && urlGivenDate) assData.given_for_fit_date = urlGivenDate;
         }
-        
-        // Helper to detect ephemeral or dead cloud-run dev server URLs
-        const isEphemeralUrl = (u: string) => {
-          if (!u) return true;
-          return u.includes('ais-dev-') || u.includes('localhost') || u.includes('/uploads/samples_');
-        };
 
-        // Ensure keys are accessible via both snake_case and camelCase
-        let resolvedDesignerPhoto = '';
-        if (subData) {
-          subData.style_number = subData.style_number || subData.styleNo || subData.styleNumber || 'Style Sample';
-          subData.type_of_sample = subData.type_of_sample || subData.sampleType || subData.typeOfSample || 'Fit Comment';
-          resolvedDesignerPhoto = extractPhotoUrl(subData.sample_photo_url) ||
-                                  extractPhotoUrl(subData.sample_photo) ||
-                                  extractPhotoUrl(subData.attachments);
-          setSubmissionData(subData);
-        }
-        
+        // 5. Resolve garment photo cleanly without blocking extra Sheet loops
+        let resolvedDesignerPhoto =
+          (subData &&
+            (extractPhotoUrl(subData.sample_photo_url) ||
+              extractPhotoUrl(subData.sample_photo) ||
+              extractPhotoUrl(subData.attachments))) ||
+          '';
+
         if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && assData) {
-          const assPhoto = extractPhotoUrl(assData.sample_photo_url) ||
-                           extractPhotoUrl(assData.sample_photo) ||
-                           extractPhotoUrl(assData.attachments);
+          const assPhoto =
+            extractPhotoUrl(assData.sample_photo_url) ||
+            extractPhotoUrl(assData.sample_photo) ||
+            extractPhotoUrl(assData.attachments);
           if (assPhoto) resolvedDesignerPhoto = assPhoto;
         }
 
-        // Check local history cache for freshly edited photo
-        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) {
-          try {
-            const rawCache = localStorage.getItem('history_cache');
-            if (rawCache) {
-              const cacheList = JSON.parse(rawCache);
-              const found = cacheList.find((c: any) => c.id === sId || (subData?.style_number && c.style_number?.trim().toLowerCase() === subData.style_number.trim().toLowerCase()));
-              if (found && found.sample_photo_url) {
-                const cachedPhoto = extractPhotoUrl(found.sample_photo_url);
-                if (cachedPhoto && !isEphemeralUrl(cachedPhoto)) {
-                  resolvedDesignerPhoto = cachedPhoto;
-                }
-              }
-            }
-          } catch (_) {}
+        if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && sheetPhotoFromGetRecord) {
+          resolvedDesignerPhoto = sheetPhotoFromGetRecord;
         }
 
-        // Check Google Sheets for matching Assignment ID or Style Number
-        // CRITICAL: Google Sheets holds the live synced state!
-        // If the model opened an OLD email link (which may contain an old or dead URL in ?samplePhoto=),
-        // Google Sheets (Col BI, BK, BM, BO, BQ) will provide the newly updated Google Drive photo!
-        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto) || !resolvedDesignerPhoto.includes('lh3.googleusercontent.com')) {
-          try {
-            const sheetId = import.meta.env.VITE_GOOGLE_SHEET_ID || '1ItCgnXRothgSUuZA4QdgLu8ElJYRg8ePpQXksvv0P_4';
-            const tabs = ['Active wear', 'Active Wear', 'LW', 'Lounge Wear', 'SW', 'Sleep Wear', 'General'];
-            for (const tab of tabs) {
-              try {
-                const res = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tab)}`);
-                const text = await res.text();
-                const json = JSON.parse(text.substring(47).slice(0, -2));
-                const rows = json.table?.rows || [];
-                for (const r of rows) {
-                  const getCellVal = (c: any) => (c && (c.v !== null && c.v !== undefined ? String(c.v) : String(c.f || ''))) || '';
-                  const cells = (r.c || []).map((cell: any) => getCellVal(cell));
-                  const matchAId = cells[49] === aId || cells.includes(aId);
-                  const matchStyle = subData?.style_number && cells[3] && cells[3].trim().toLowerCase() === subData.style_number.trim().toLowerCase();
-                  
-                  if (matchAId || matchStyle) {
-                    let sheetPhoto = '';
-                    // Check all possible sample photo columns: BI (60), BK (62), BM (64), BO (66), BQ (68), AY (50), BH (59)
-                    const sampleCols = [60, 62, 64, 66, 68, 50, 59];
-                    for (const cIdx of sampleCols) {
-                      if (r.c && r.c[cIdx]) {
-                        const cellObj = r.c[cIdx];
-                        const extracted = extractPhotoUrl(cellObj.v) || extractPhotoUrl(cellObj.f);
-                        if (extracted) {
-                          sheetPhoto = extracted;
-                          // If it's a permanent Google Drive image, prioritize it immediately
-                          if (extracted.includes('lh3.googleusercontent.com')) break;
-                        }
-                      }
-                    }
-
-                    if (sheetPhoto) {
-                      resolvedDesignerPhoto = sheetPhoto;
-                      break;
-                    }
-                  }
-                }
-                if (resolvedDesignerPhoto && resolvedDesignerPhoto.includes('lh3.googleusercontent.com')) break;
-              } catch (_) {}
-            }
-          } catch (_) {}
+        if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && hasInstantUrlPhoto) {
+          resolvedDesignerPhoto = urlPhoto;
         }
 
-        // Only fallback to URL query param if no valid permanent photo was found
-        if (!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) {
-          const urlPhoto = new URLSearchParams(window.location.search).get('samplePhoto');
-          if (urlPhoto) {
-            const extractedUrl = extractPhotoUrl(decodeURIComponent(urlPhoto));
-            if (extractedUrl) {
-              resolvedDesignerPhoto = extractedUrl;
-            }
-          }
-        }
-
-        // Check other submissions with matching style_number in Supabase as final fallback
+        // Final fallback: check matching style_number in Supabase ONLY if still no valid photo
         if ((!resolvedDesignerPhoto || isEphemeralUrl(resolvedDesignerPhoto)) && subData?.style_number) {
           try {
             const { data: styleMatches } = await supabase
@@ -637,7 +550,9 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
               .not('sample_photo_url', 'is', null)
               .limit(1);
             if (styleMatches && styleMatches.length > 0) {
-              const matchPhoto = extractPhotoUrl(styleMatches[0].sample_photo_url) || extractPhotoUrl(styleMatches[0].attachments);
+              const matchPhoto =
+                extractPhotoUrl(styleMatches[0].sample_photo_url) ||
+                extractPhotoUrl(styleMatches[0].attachments);
               if (matchPhoto && !isEphemeralUrl(matchPhoto)) {
                 resolvedDesignerPhoto = matchPhoto;
               }
@@ -645,25 +560,35 @@ export function ModelResponseView({ submissionId, assignmentId, round }: ModelRe
           } catch (_) {}
         }
 
-        if (resolvedDesignerPhoto) {
-          console.log("[ModelResponseView] Successfully resolved designer reference photo");
+        if (cancelled) return;
+
+        if (subData) {
+          subData.style_number = subData.style_number || subData.styleNo || subData.styleNumber || 'Style Sample';
+          subData.type_of_sample = subData.type_of_sample || subData.sampleType || subData.typeOfSample || 'Fit Comment';
+          setSubmissionData(subData);
+        }
+
+        if (resolvedDesignerPhoto && !isEphemeralUrl(resolvedDesignerPhoto)) {
           setDesignerPhoto(resolvedDesignerPhoto);
         }
-        
+
         if (assData) {
           assData.model_name = assData.model_name || assData.modelName || 'Model';
           assData.model_email = assData.model_email || assData.modelEmail || '';
           assData.given_for_fit_date = assData.given_for_fit_date || assData.givenForFitDate || '';
           setAssignmentData(assData);
         }
-
-      } catch (error) {
-        console.error("Critical fetch error:", error);
+      } catch (err) {
+        console.error('Critical fetch error:', err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
+
     fetchData();
+    return () => {
+      cancelled = true;
+    };
   }, [submissionId, assignmentId, round]);
 
   // Refactored Prefill Logic (Triggers when assignmentData is loaded)
